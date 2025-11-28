@@ -1,0 +1,586 @@
+import os
+import torch
+import numpy as np
+import matplotlib.pyplot as plt
+from monai.losses import SSIMLoss
+from sklearn.metrics import (
+    roc_auc_score, roc_curve, precision_recall_curve, 
+    average_precision_score, confusion_matrix, f1_score
+)
+from torch.amp import autocast
+from tqdm import tqdm
+
+from pathology.utils.common import is_main_process, ensure_dir
+from pathology.utils.data_utils import parse_batch
+
+# =============================================================
+# 1. Reconstruction Error Logic
+# =============================================================
+
+class ReconstructionErrorAnalyzer:
+    """Computes and aggregates reconstruction error maps."""
+    def __init__(self, method='combined', ssim_weight=0.3, percentile_agg=95):
+        self.method = method
+        self.ssim_weight = ssim_weight
+        self.percentile_agg = percentile_agg
+        self.ssim_module = SSIMLoss(spatial_dims=3, data_range=2.0, win_size=5)
+        
+    def compute_error_map(self, original, reconstruction, mask=None):
+        if self.method == 'mae':
+            error_map = torch.abs(original - reconstruction)
+        elif self.method == 'mse':
+            error_map = (original - reconstruction) ** 2
+        elif self.method == 'ssim':
+            error_map = self._compute_local_ssim(original, reconstruction)
+        elif self.method == 'combined':
+            mae = torch.abs(original - reconstruction)
+            ssim_loss = self._compute_local_ssim(original, reconstruction)
+            error_map = mae + self.ssim_weight * ssim_loss
+        else:
+            raise ValueError(f"Unknown method: {self.method}")
+        
+        if mask is not None:
+            error_map = error_map * mask
+        return error_map
+
+    def _compute_local_ssim(self, x, y):
+        return self.ssim_module(x, y)
+
+    def aggregate_score(self, error_map, mask=None, method="mean"):
+        """Aggregates voxel-wise errors into a scalar score per volume."""
+        bsz = error_map.shape[0]
+        scores = []
+        for i in range(bsz):
+            err = error_map[i]
+            if mask is not None:
+                valid_err = err[mask[i] > 0.5]
+                if valid_err.numel() == 0:
+                    scores.append(0.0)
+                    continue
+                err_flat = valid_err
+            else:
+                err_flat = err.flatten()
+
+            if method == "mean":
+                score = err_flat.mean()
+            elif method == "max":
+                score = err_flat.max()
+            elif method == "percentile":
+                score = torch.quantile(err_flat, self.percentile_agg / 100.0)
+            else:
+                raise ValueError(f"Unknown aggregation method: {method}")
+            
+            scores.append(score.item())
+        return torch.tensor(scores, device=error_map.device)
+
+# =============================================================
+# 2. Threshold Calibration
+# =============================================================
+
+class ThresholdCalibrator:
+    """Calibrates decision threshold using Healthy Validation data."""
+    def __init__(self, mode='fpr', target_fpr=0.05):
+        self.mode = mode
+        self.target_fpr = target_fpr
+        self.threshold = None
+
+    def calibrate(self, scores, labels=None):
+        scores_np = np.array(scores)
+        
+        if self.mode == 'fpr':
+            # Threshold at (1 - target_fpr) quantile of healthy scores
+            self.threshold = float(np.quantile(scores_np, 1.0 - self.target_fpr))
+            
+        elif self.mode in ['youden', 'f1']:
+            if labels is None:
+                raise ValueError(f"Labels required for {self.mode} calibration")
+            fpr, tpr, thresholds = roc_curve(labels, scores_np)
+            
+            if self.mode == 'youden':
+                idx = np.argmax(tpr - fpr)
+            else: # f1
+                f1_scores = [f1_score(labels, scores_np >= t) for t in thresholds]
+                idx = np.argmax(f1_scores)
+            self.threshold = float(thresholds[idx])
+            
+        return self.threshold
+
+# =============================================================
+# 3. Uncertainty Estimation
+# =============================================================
+
+class UncertaintyEstimator:
+    """Estimates epistemic uncertainty via Monte Carlo sampling."""
+    def __init__(self, n_samples=10):
+        self.n_samples = n_samples
+    
+    def estimate(self, model, volume, tooth_id, device, t_star=None):
+        model.eval()
+        recons = []
+        
+        with torch.no_grad():
+            for _ in range(self.n_samples):
+                # Handle VAE (stochastic latent) vs Diffusion (stochastic noise)
+                if hasattr(model, 'q_sample'): # Diffusion
+                    # For diffusion, we re-sample the noise added at t*
+                    t = torch.full((volume.size(0),), t_star, device=device, dtype=torch.long)
+                    x_t, _ = model.q_sample(volume, t) # New noise every time
+                    with autocast(device_type="cuda", enabled=True, dtype=torch.bfloat16):
+                        x_hat = model.ddim_sample(volume.shape, device, x_t=x_t, tooth_id=tooth_id, start_t=t_star, ddim_steps=max(1, t_star//5))
+                else: # VAE
+                    # VAE forward pass samples z ~ N(mu, sigma)
+                    x_hat, _, _ = model(volume, tooth_id)
+                
+                recons.append(x_hat)
+        
+        recons = torch.stack(recons, dim=0) # (N, B, C, D, H, W)
+        uncertainty_map = recons.std(dim=0)
+        mean_recon = recons.mean(dim=0)
+        
+        return uncertainty_map, mean_recon
+
+# =============================================================
+# 4. Evaluation Logic & Metrics
+# =============================================================
+
+def bootstrap_roc_curve(scores, labels, n_bootstraps=1000, seed=42):
+    rng = np.random.RandomState(seed)
+    fpr_grid = np.linspace(0, 1, 100)
+    tpr_bootstraps = []
+
+    for _ in range(n_bootstraps):
+        indices = rng.choice(len(scores), len(scores), replace=True)
+        if len(np.unique(labels[indices])) < 2:
+            continue  # skip if only one class present
+        fpr, tpr, _ = roc_curve(labels[indices], scores[indices])
+        tpr_interp = np.interp(fpr_grid, fpr, tpr)
+        tpr_bootstraps.append(tpr_interp)
+
+    tpr_bootstraps = np.array(tpr_bootstraps)
+    mean_tpr = tpr_bootstraps.mean(axis=0)
+    std_tpr = tpr_bootstraps.std(axis=0)
+
+    return fpr_grid, mean_tpr, std_tpr
+
+def bootstrap_pr_curve(scores, labels, n_bootstraps=1000, seed=42):
+    rng = np.random.RandomState(seed)
+    recall_grid = np.linspace(0, 1, 100)
+    precision_bootstraps = []
+
+    for _ in range(n_bootstraps):
+        indices = rng.choice(len(scores), len(scores), replace=True)
+        if len(np.unique(labels[indices])) < 2:
+            continue  # skip if only one class present
+        precision, recall, _ = precision_recall_curve(labels[indices], scores[indices])
+        precision_interp = np.interp(recall_grid, recall[::-1], precision[::-1])  # reverse for monotonicity
+        precision_bootstraps.append(precision_interp)
+
+    precision_bootstraps = np.array(precision_bootstraps)
+    mean_precision = precision_bootstraps.mean(axis=0)
+    std_precision = precision_bootstraps.std(axis=0)
+
+    return recall_grid, mean_precision, std_precision
+
+class PathologyDetectionEvaluator:
+    """Comprehensive evaluation for pathology detection."""
+    
+    def __init__(self, save_dir=None):
+        self.save_dir = save_dir
+        self.results = {}
+        
+    def evaluate(self, anomaly_scores, labels, threshold=None):
+        """
+        Comprehensive evaluation of pathology detection.
+        
+        Args:
+            anomaly_scores: (N,) array of anomaly scores
+            labels: (N,) array of binary labels (0=healthy, 1=pathological)
+            threshold: Optional fixed threshold
+            save_curves: Whether to save ROC/PR curves
+            
+        Returns:
+            metrics: Dictionary of evaluation metrics
+        """
+        scores_np = np.array(anomaly_scores)
+        labels_np = np.array(labels)
+        
+        # ROC curve and AUROC
+        fpr, tpr, thresholds_roc = roc_curve(labels_np, scores_np)
+        auroc = roc_auc_score(labels_np, scores_np)
+        
+        # Precision-Recall curve and AUPRC
+        precision, recall, thresholds_pr = precision_recall_curve(labels_np, scores_np)
+        auprc = average_precision_score(labels_np, scores_np)
+        
+        # Find optimal threshold (Youden's J statistic)
+        j_scores = tpr - fpr
+        optimal_idx = np.argmax(j_scores)
+        optimal_threshold = thresholds_roc[optimal_idx]
+        optimal_tpr = tpr[optimal_idx]
+        optimal_fpr = fpr[optimal_idx]
+        
+        # Use provided threshold or optimal
+        if threshold is None:
+            threshold = optimal_threshold
+        
+        # Compute confusion matrix at threshold
+        predictions = (scores_np >= threshold).astype(int)
+        tn, fp, fn, tp = confusion_matrix(labels_np, predictions).ravel()
+        
+        sensitivity = tp / (tp + fn) if (tp + fn) > 0 else 0
+        specificity = tn / (tn + fp) if (tn + fp) > 0 else 0
+        ppv = tp / (tp + fp) if (tp + fp) > 0 else 0  # Positive Predictive Value
+        npv = tn / (tn + fn) if (tn + fn) > 0 else 0  # Negative Predictive Value
+        f1 = 2 * tp / (2 * tp + fp + fn) if (2 * tp + fp + fn) > 0 else 0
+        
+        fpr_grid, mean_tpr, std_tpr = bootstrap_roc_curve(scores_np, labels_np)
+        recall_grid, mean_precision, std_precision = bootstrap_pr_curve(scores_np, labels_np)
+
+        metrics = {
+            'auroc': float(auroc),
+            'auprc': float(auprc),
+            'labels': labels_np.tolist(),
+            'scores': scores_np.tolist(),
+            'optimal_threshold': float(optimal_threshold),
+            'threshold_used': float(threshold),
+            'sensitivity': float(sensitivity),
+            'specificity': float(specificity),
+            'ppv': float(ppv),
+            'npv': float(npv),
+            'f1_score': float(f1),
+            'tp': int(tp), 'fp': int(fp), 'tn': int(tn), 'fn': int(fn),
+            'optimal_tpr': float(optimal_tpr),
+            'optimal_fpr': float(optimal_fpr),
+        }
+        
+        # Save curves
+        if self.save_dir:
+            self._plot_roc_curve(fpr_grid, mean_tpr, auroc, optimal_fpr, optimal_tpr, std_tpr)
+            self._plot_pr_curve(recall_grid, mean_precision, auprc, std_precision)
+            self._plot_score_distributions(scores_np, labels_np, threshold)
+        
+        self.results = metrics
+        return metrics
+    
+    def _plot_roc_curve(self, fpr, tpr, auroc, opt_fpr, opt_tpr, std_tpr):
+        """Plot and save ROC curve."""
+        
+        plt.figure(figsize=(8, 6))
+        plt.plot(fpr, tpr, 'b-', linewidth=2, label=f'ROC (AUC={auroc:.3f})')
+        plt.plot([0, 1], [0, 1], 'k--', linewidth=1, label='Random')
+        plt.plot(opt_fpr, opt_tpr, 'ro', markersize=10, label=f'Optimal (TPR={opt_tpr:.3f}, FPR={opt_fpr:.3f})')
+        plt.fill_between(fpr, tpr - std_tpr, tpr + std_tpr, color='blue', alpha=0.2, label='±1 std')
+        plt.xlabel('False Positive Rate', fontsize=12)
+        plt.ylabel('True Positive Rate', fontsize=12)
+        plt.title('ROC Curve - Pathology Detection', fontsize=14)
+        plt.legend(fontsize=10)
+        plt.grid(alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(os.path.join(self.save_dir, 'roc_curve.png'), dpi=150)
+        plt.close()
+    
+    def _plot_pr_curve(self, recall, precision, auprc, std_precision):
+        """Plot and save Precision-Recall curve."""
+
+        
+        plt.figure(figsize=(8, 6))
+        plt.plot(recall, precision, 'b-', linewidth=2, label=f'PR (AUC={auprc:.3f})')
+        plt.fill_between(recall, precision - std_precision, precision + std_precision, color='blue', alpha=0.2, label='±1 std')
+        plt.xlabel('Recall', fontsize=12)
+        plt.ylabel('Precision', fontsize=12)
+        plt.title('Precision-Recall Curve', fontsize=14)
+        plt.legend(fontsize=10)
+        plt.grid(alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(os.path.join(self.save_dir, 'pr_curve.png'), dpi=150)
+        plt.close()
+    
+    def _plot_score_distributions(self, scores, labels, threshold):
+        """Plot distribution of anomaly scores for healthy vs pathological."""
+
+        
+        healthy_scores = scores[labels == 0]
+        pathological_scores = scores[labels == 1]
+        
+        plt.figure(figsize=(10, 6))
+        plt.hist(healthy_scores, bins=50, alpha=0.6, label='Healthy', color='green', density=True)
+        plt.hist(pathological_scores, bins=50, alpha=0.6, label='Pathological', color='red', density=True)
+        plt.axvline(threshold, color='black', linestyle='--', linewidth=2, label=f'Threshold={threshold:.4f}')
+        plt.xlabel('Anomaly Score', fontsize=12)
+        plt.ylabel('Density', fontsize=12)
+        plt.title('Anomaly Score Distributions', fontsize=14)
+        plt.legend(fontsize=10)
+        plt.grid(alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(os.path.join(self.save_dir, 'score_distributions.png'), dpi=150)
+        plt.close()
+
+    def evaluate_per_pathology(self, scores, labels, pathology_names):
+        """Breakdown performance by pathology type."""
+        # Extract unique pathologies
+        unique_paths = set()
+        for p_list in pathology_names:
+            if isinstance(p_list, list): unique_paths.update(p_list)
+            elif isinstance(p_list, str): unique_paths.add(p_list)
+            
+        results = {}
+        # Filter only pathological samples for breakdown
+        path_indices = np.where(labels == 1)[0]
+        healthy_indices = np.where(labels == 0)[0]
+        healthy_scores = scores[healthy_indices]
+        
+        for p_name in unique_paths:
+            # Find indices having this pathology
+            p_idxs = [i for i in path_indices if p_name in pathology_names[i]]
+            if len(p_idxs) < 5: continue # Skip rare ones
+            
+            p_scores = scores[p_idxs]
+            
+            # Compare specific pathology vs All Healthy
+            curr_scores = np.concatenate([p_scores, healthy_scores])
+            curr_labels = np.concatenate([np.ones(len(p_scores)), np.zeros(len(healthy_scores))])
+            
+            try:
+                results[p_name] = {
+                    'auroc': roc_auc_score(curr_labels, curr_scores),
+                    'count': len(p_idxs)
+                }
+            except: pass
+            
+        return results
+
+# =============================================================
+# Core Pipelines
+# =============================================================
+
+@torch.no_grad()
+def compute_anomaly_score(model, x, t_star=None, tooth_id=None, mask=None, 
+                         metric='combined', return_map=False):
+    """
+    Unified anomaly scoring for VAE and Diffusion.
+    """
+    device = x.device
+    
+    # 1. Reconstruct
+    if hasattr(model, 'q_sample'): # Diffusion
+        if t_star is None: raise ValueError("t_star required for diffusion")
+        
+        bsz = x.size(0)
+        t = torch.full((bsz,), t_star, device=device, dtype=torch.long)
+        
+        # Noise
+        x_t, _ = model.q_sample(x, t)
+        
+        # Denoise (Reconstruct)
+        with autocast(device_type="cuda", enabled=True, dtype=torch.bfloat16):
+            x_hat = model.ddim_sample(
+                shape=x.shape, device=device, x_t=x_t, tooth_id=tooth_id,
+                start_t=t_star, ddim_steps=max(1, t_star // 5)
+            )
+    else: # VAE
+        x_hat, _, _ = model(x, tooth_id)
+
+    # 2. Compute Error Map
+    analyzer = ReconstructionErrorAnalyzer(method=metric)
+    error_map = analyzer.compute_error_map(x, x_hat, mask)
+    
+    # 3. Aggregate Score
+    score = analyzer.aggregate_score(error_map, mask)
+    
+    if return_map:
+        return score, error_map, x_hat
+    return score
+
+@torch.no_grad()
+def find_optimal_t_star(model, healthy_loader, pathology_loader, device, config,
+                       t_range=None, n_samples=100):
+    """Optimizes t* for Diffusion models using Cohen's d."""
+    if not hasattr(model, 'q_sample'):
+        print("Model is not diffusion. Skipping t* search.")
+        return None, 0.0
+
+    if t_range is None: t_range = [50, 150, 250, 350, 450, 550]
+    
+    best_t = None
+    best_sep = -float('inf')
+    
+    print("Searching for optimal t*...")
+    for t in t_range:
+        # Get scores for healthy subset
+        h_scores = _collect_scores(model, healthy_loader, device, config, t, limit=n_samples)
+        # Get scores for pathology subset
+        p_scores = _collect_scores(model, pathology_loader, device, config, t, limit=n_samples)
+        
+        if len(h_scores) == 0 or len(p_scores) == 0: continue
+
+        # Compute Separation (Cohen's d)
+        h_mean, h_std = np.mean(h_scores), np.std(h_scores)
+        p_mean, p_std = np.mean(p_scores), np.std(p_scores)
+        pooled_std = np.sqrt((h_std**2 + p_std**2) / 2) + 1e-8
+        d = (p_mean - h_mean) / pooled_std
+        
+        if is_main_process():
+            print(f"t={t}: d={d:.3f} (H_mu={h_mean:.3f}, P_mu={p_mean:.3f})")
+            
+        if d > best_sep:
+            best_sep = d
+            best_t = t
+            
+    return best_t, best_sep
+
+def _collect_scores(model, loader, device, config, t_star=None, limit=None):
+    scores = []
+    count = 0
+    for batch in loader:
+        if limit and count >= limit: break
+        x, mask, tid, _ = parse_batch(batch, device)
+        
+        batch_scores = compute_anomaly_score(
+            model, x, t_star=t_star, tooth_id=tid, 
+            mask=mask if getattr(config, 'use_mask_for_scoring', True) else None,
+            metric=getattr(config, 'anomaly_metric', 'combined')
+        )
+        scores.extend(batch_scores.cpu().tolist())
+        count += len(x)
+    return scores
+
+@torch.no_grad()
+def evaluate_anomaly_detection(model, healthy_val_loader, healthy_loader, pathology_loader, device, config, 
+                               t_star=None, epoch=None, uncertainty_estimator=None):
+    """
+    Full evaluation pipeline.
+    1. Collect scores on Healthy (for calibration) and Pathology (for testing).
+    2. Calibrate threshold.
+    3. Compute metrics.
+    4. Visualize samples (with optional Uncertainty).
+    """
+    # 1. Collect Scores
+    limit = getattr(config, 'eval_samples', None)
+    
+    h_val_scores = _collect_scores(model, healthy_val_loader, device, config, t_star, limit)
+    h_scores = _collect_scores(model, healthy_loader, device, config, t_star, limit)
+    p_scores = _collect_scores(model, pathology_loader, device, config, t_star, limit)
+    
+    all_scores = p_scores + h_scores
+    all_labels = [1]*len(p_scores) + [0]*len(h_scores) 
+    
+    # 2. Calibrate Threshold (using Healthy scores)
+    calibrator = ThresholdCalibrator(target_fpr=getattr(config, 'target_fpr', 0.05))
+    threshold = calibrator.calibrate(h_val_scores)
+    
+    # 3. Calculate Metrics
+    save_dir = getattr(config, 'plots_dir', 'plots')
+    if epoch is not None: save_dir = os.path.join(save_dir, f"epoch_{epoch}")
+    ensure_dir(save_dir)
+    
+    evaluator = PathologyDetectionEvaluator(save_dir if is_main_process() else None)
+    metrics = evaluator.evaluate(all_scores, all_labels, threshold)
+    
+    # Get Pathology Names for breakdown
+    p_names = []
+    for batch in pathology_loader:
+        if len(p_names) >= len(p_scores): break
+        _, _, _, info = parse_batch(batch, device)
+        if info: p_names.extend(info)
+        else: p_names.extend(["Unknown"] * batch[0].size(0))
+    
+    path_breakdown = evaluator.evaluate_per_pathology(np.array(all_scores), np.array(all_labels), 
+                                                       p_names)
+    
+    # 4. Visualize (Main Process Only)
+    if is_main_process():
+        _save_visuals(model, pathology_loader, device, config, t_star, save_dir, 
+                      threshold, uncertainty_estimator, "pathology")
+        _save_visuals(model, healthy_loader, device, config, t_star, save_dir, 
+                      threshold, uncertainty_estimator, "healthy")
+
+    return {'metrics': metrics, 'pathology_breakdown': path_breakdown}
+
+def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, unc_estimator, label):
+    """Helper to save visualizations with optional uncertainty."""
+    try:
+        count = 0
+
+        batch = next(iter(loader))
+        for idx, batch in enumerate(loader):
+            x, mask, tid, info = parse_batch(batch, device)
+
+            if count >= 20:
+                break
+            
+            # Visualize up to 10 samples
+            for i in range(len(x)):
+                score, err_map, x_recon = compute_anomaly_score(
+                    model, x[i:i+1], t_star, tid[i:i+1], mask=None, return_map=True
+                )
+                pred = "pathology" if score >= threshold else "healthy"
+                if pred != label:
+                    continue
+                
+                count += 1
+                # Compute Uncertainty if estimator provided
+                unc_map = None
+                if unc_estimator:
+                    unc_map, _ = unc_estimator.estimate(model, x[i:i+1], tid[i:i+1], device, t_star)
+
+                # --- Slice indices ---
+                mid_axial    = x.shape[2] // 2   # Z axis (axial)
+                mid_sagittal = x.shape[3] // 2   # Y axis (sagittal)
+                mid_coronal  = x.shape[4] // 2   # X axis (coronal)
+
+                # --- Prepare subplot grid ---
+                cols = 4 if unc_map is not None else 3
+                rows = 3  # axial, sagittal, coronal
+                fig, axs = plt.subplots(rows, cols, figsize=(4*cols, 4*rows))
+
+                # Helper to plot one slice row
+                def plot_row(ax_row, slice_in, slice_recon, slice_err, slice_unc=None, title_prefix=""):
+                    ax_row[0].imshow(slice_in.cpu(), cmap='gray')
+                    ax_row[0].set_title(f"{title_prefix} Input"); ax_row[0].axis('off')
+
+                    ax_row[1].imshow(slice_recon.cpu(), cmap='gray')
+                    ax_row[1].set_title(f"{title_prefix} Recon"); ax_row[1].axis('off')
+
+                    im_err = ax_row[2].imshow(slice_err.cpu(), cmap='hot')
+                    ax_row[2].set_title(f"{title_prefix} Error (S={score.item():.2f})"); ax_row[2].axis('off')
+                    fig.colorbar(im_err, ax=ax_row[2], fraction=0.046, pad=0.04)
+
+                    if slice_unc is not None:
+                        im_unc = ax_row[3].imshow(slice_unc.cpu(), cmap='viridis')
+                        ax_row[3].set_title(f"{title_prefix} Uncertainty"); ax_row[3].axis('off')
+                        fig.colorbar(im_unc, ax=ax_row[3], fraction=0.046, pad=0.04)
+
+                # --- Axial ---
+                plot_row(axs[0], 
+                        x[i,0,mid_axial], 
+                        x_recon[0,0,mid_axial], 
+                        err_map[0,0,mid_axial], 
+                        unc_map[0,0,mid_axial] if unc_map is not None else None,
+                        "Axial")
+
+                # --- Sagittal ---
+                plot_row(axs[1], 
+                        x[i,0,:,mid_sagittal], 
+                        x_recon[0,0,:,mid_sagittal], 
+                        err_map[0,0,:,mid_sagittal], 
+                        unc_map[0,0,:,mid_sagittal] if unc_map is not None else None,
+                        "Sagittal")
+
+                # --- Coronal ---
+                plot_row(axs[2], 
+                        x[i,0,:, :, mid_coronal], 
+                        x_recon[0,0,:, :, mid_coronal], 
+                        err_map[0,0,:, :, mid_coronal], 
+                        unc_map[0,0,:, :, mid_coronal] if unc_map is not None else None,
+                        "Coronal")
+
+                info_t = info[i] if info else ""
+                plt.suptitle(f"{label.upper()} | {info_t}")
+                plt.tight_layout()
+                plt.savefig(os.path.join(save_dir, f"{label}_{count}.png"))
+                plt.close()
+
+            
+    except Exception as e:
+        print(f"Visual save failed: {e}")
+
