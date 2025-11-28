@@ -37,7 +37,6 @@ myenv/
 
 # --- Data (Crucial for Medical Imaging) ---
 # Ignore raw data folders
-data/
 teeth_volume/
 teeth_masks/
 
@@ -59,9 +58,8 @@ checkpoints/
 *.onnx
 
 # --- Outputs & Logs ---
-output/
+
 runs/
-plots/
 inference_results/
 logs/
 *.log
