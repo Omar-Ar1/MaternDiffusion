@@ -497,18 +497,16 @@ def evaluate_anomaly_detection(model, healthy_val_loader, healthy_loader, pathol
     return {'metrics': metrics, 'pathology_breakdown': path_breakdown}
 
 def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, unc_estimator, label):
-    """Helper to save visualizations with optional uncertainty."""
+    """Helper to save visualizations with optional uncertainty, masked to ROI and max-error slice."""
     try:
         count = 0
 
-        batch = next(iter(loader))
-        for idx, batch in enumerate(loader):
+        for batch in loader:
             x, mask, tid, info = parse_batch(batch, device)
 
             if count >= 20:
                 break
             
-            # Visualize up to 10 samples
             for i in range(len(x)):
                 score, err_map, x_recon = compute_anomaly_score(
                     model, x[i:i+1], t_star, tid[i:i+1], mask=None, return_map=True
@@ -518,22 +516,32 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                     continue
                 
                 count += 1
+
                 # Compute Uncertainty if estimator provided
                 unc_map = None
                 if unc_estimator:
                     unc_map, _ = unc_estimator.estimate(model, x[i:i+1], tid[i:i+1], device, t_star)
 
+                # --- Masked maps ---
+                mask_i = mask[i].squeeze(0)  # shape [D,H,W]
+                err_map_masked = err_map[0,0] * mask_i
+                unc_map_masked = unc_map[0,0] * mask_i if unc_map is not None else None
+
                 # --- Slice indices ---
-                mid_axial    = x.shape[2] // 2   # Z axis (axial)
-                mid_sagittal = x.shape[3] // 2   # Y axis (sagittal)
-                mid_coronal  = x.shape[4] // 2   # X axis (coronal)
+                mid_axial    = x.shape[2] // 2
+                mid_sagittal = x.shape[3] // 2
+                mid_coronal  = x.shape[4] // 2
+
+                # --- Find max-error slice (axial by default) ---
+                # Compute mean error per axial slice inside mask
+                axial_errors = err_map_masked.mean(dim=(1,2))  # average over H,W
+                max_axial_idx = torch.argmax(axial_errors).item()
 
                 # --- Prepare subplot grid ---
                 cols = 4 if unc_map is not None else 3
-                rows = 3  # axial, sagittal, coronal
+                rows = 4  # axial, sagittal, coronal, max-error axial
                 fig, axs = plt.subplots(rows, cols, figsize=(4*cols, 4*rows))
 
-                # Helper to plot one slice row
                 def plot_row(ax_row, slice_in, slice_recon, slice_err, slice_unc=None, title_prefix=""):
                     ax_row[0].imshow(slice_in.cpu(), cmap='gray')
                     ax_row[0].set_title(f"{title_prefix} Input"); ax_row[0].axis('off')
@@ -550,29 +558,37 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                         ax_row[3].set_title(f"{title_prefix} Uncertainty"); ax_row[3].axis('off')
                         fig.colorbar(im_unc, ax=ax_row[3], fraction=0.046, pad=0.04)
 
-                # --- Axial ---
-                plot_row(axs[0], 
-                        x[i,0,mid_axial], 
-                        x_recon[0,0,mid_axial], 
-                        err_map[0,0,mid_axial], 
-                        unc_map[0,0,mid_axial] if unc_map is not None else None,
-                        "Axial")
+                # --- Axial mid ---
+                plot_row(axs[0],
+                         x[i,0,mid_axial],
+                         x_recon[0,0,mid_axial],
+                         err_map_masked[mid_axial],
+                         unc_map_masked[mid_axial] if unc_map_masked is not None else None,
+                         "Axial (mid)")
 
-                # --- Sagittal ---
-                plot_row(axs[1], 
-                        x[i,0,:,mid_sagittal], 
-                        x_recon[0,0,:,mid_sagittal], 
-                        err_map[0,0,:,mid_sagittal], 
-                        unc_map[0,0,:,mid_sagittal] if unc_map is not None else None,
-                        "Sagittal")
+                # --- Sagittal mid ---
+                plot_row(axs[1],
+                         x[i,0,:,mid_sagittal],
+                         x_recon[0,0,:,mid_sagittal],
+                         err_map_masked[:,mid_sagittal],
+                         unc_map_masked[:,mid_sagittal] if unc_map_masked is not None else None,
+                         "Sagittal (mid)")
 
-                # --- Coronal ---
-                plot_row(axs[2], 
-                        x[i,0,:, :, mid_coronal], 
-                        x_recon[0,0,:, :, mid_coronal], 
-                        err_map[0,0,:, :, mid_coronal], 
-                        unc_map[0,0,:, :, mid_coronal] if unc_map is not None else None,
-                        "Coronal")
+                # --- Coronal mid ---
+                plot_row(axs[2],
+                         x[i,0,:,:,mid_coronal],
+                         x_recon[0,0,:,:,mid_coronal],
+                         err_map_masked[:,:,mid_coronal],
+                         unc_map_masked[:,:,mid_coronal] if unc_map_masked is not None else None,
+                         "Coronal (mid)")
+
+                # --- Max-error axial slice ---
+                plot_row(axs[3],
+                         x[i,0,max_axial_idx],
+                         x_recon[0,0,max_axial_idx],
+                         err_map_masked[max_axial_idx],
+                         unc_map_masked[max_axial_idx] if unc_map_masked is not None else None,
+                         f"Axial (max error idx={max_axial_idx})")
 
                 info_t = info[i] if info else ""
                 plt.suptitle(f"{label.upper()} | {info_t}")
@@ -580,7 +596,7 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                 plt.savefig(os.path.join(save_dir, f"{label}_{count}.png"))
                 plt.close()
 
-            
+
     except Exception as e:
         print(f"Visual save failed: {e}")
 
