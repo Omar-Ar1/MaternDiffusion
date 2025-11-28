@@ -99,6 +99,7 @@ def get_inference_parser():
     parser.add_argument("--t_star", type=int, default=None, help="Manual t* override (skips search)")
     parser.add_argument("--visualize_n", type=int, default=10)
     parser.add_argument("--save_all_predictions", action="store_true")
+    parser.add_argument("--use_mask_for_scoring", action="store_true", help="Use Mask for Scoring")
     
     # Overrides for robust eval
     parser.add_argument("--anomaly_metric", type=str, default="combined")

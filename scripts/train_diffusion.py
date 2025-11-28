@@ -187,6 +187,7 @@ def main():
     )
 
     # 4. Model Setup
+    device = "cuda" if torch.cuda.is_available() else "cpu"
     print("[Model] Initializing Diffusion Model...")
     unet = UNet3D_Eps(
         in_ch=1,
@@ -194,7 +195,7 @@ def main():
         ch_mult=(1, 2, 4, 4),
         mid_attn=True,
         time_dim=256
-    )
+    ).to(device)
     
     diffusion = GaussianDiffusion(
         unet,

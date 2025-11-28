@@ -200,16 +200,25 @@ class ToothNPYDataset(Dataset):
                 # Exclude patients from TRAIN and VAL (Test patients are technically unseen by model, 
                 # but usually we exclude all healthy candidates from Train/Val)
                 # Requirement: "Patients not present in Train/Val splits of healthy"
+                count_train = set()
+                count_val = set()
+                count_test = set()
                 for s in ['train', 'val', 'test']:
                     for item in h_data.get(s, []):
                         cbct_id = _extract_cbct_id(item['volume'])
+                        if s == 'train': count_train.add(cbct_id)
+                        if s == 'val': count_val.add(cbct_id)
+                        if s == 'test': count_test.add(cbct_id)
                         # Exclude patients from TRAIN + TEST for pathological validation
                         if s in ['train', 'test']: excluded_cbcts_val.add(cbct_id)
                         
                         # Exclude patients from TRAIN + VAL for pathological test
                         if s in ['train', 'val']: excluded_cbcts_test.add(cbct_id)
                         
-                
+            print(f'Found {len(count_train)} patients in Healthy Train Set')
+            print(f'Found {len(count_test)} patients in Healthy Test Set')
+            print(f'Found {len(count_val)} patients in Healthy Validation Set')
+
             print(f"Creating Pathological split. Excluded {len(excluded_cbcts_test)} patients found in Healthy Train/Val. Excluded {len(excluded_cbcts_val)} patients found in Healthy Train/Test")
         else:
             print("⚠️ Warning: Corresponding Healthy splits not found. Creating Pathological set without exclusions.")
@@ -260,7 +269,7 @@ class ToothNPYDataset(Dataset):
         return {
             'val': [{'volume': v, 'mask': m, 'tooth_id': t, 'diseases': d} for v, m, t, d in candidates['val']],
             'test': [{'volume': v, 'mask': m, 'tooth_id': t, 'diseases': d} for v, m, t, d in candidates['test']],
-            'config': {'val_ratio': val_ratio, 'test_ratio': test_ratio, 'seed': rng_seed, 'excluded_patients': len(excluded_cbcts)}
+            'config': {'val_ratio': val_ratio, 'test_ratio': test_ratio, 'seed': rng_seed, 'excluded_patients': len(excluded_cbcts_val) + len(excluded_cbcts_test)}
         }
 
     def _print_stats(self, data, has_disease=False):
@@ -303,7 +312,7 @@ class ToothNPYDataset(Dataset):
         v_t = torch.clamp(v_t, 0.0, 4095.0)
         v_t = (v_t / 4095.0) * 2.0 - 1.0
         
-        sample = {'volume': v_t.squeeze(0), 'mask': m_t} # Transform mask placeholder
+        sample = {'volume': v_t.squeeze(0), 'mask': m_t.squeeze(0)} # Transform mask placeholder
         if self.transform:
             sample = self.transform(sample)
         

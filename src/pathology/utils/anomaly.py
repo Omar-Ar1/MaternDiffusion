@@ -19,7 +19,7 @@ from pathology.utils.data_utils import parse_batch
 
 class ReconstructionErrorAnalyzer:
     """Computes and aggregates reconstruction error maps."""
-    def __init__(self, method='combined', ssim_weight=0.3, percentile_agg=95):
+    def __init__(self, method='combined', ssim_weight=0.0, percentile_agg=95):
         self.method = method
         self.ssim_weight = ssim_weight
         self.percentile_agg = percentile_agg
