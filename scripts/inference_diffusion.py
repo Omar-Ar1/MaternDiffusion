@@ -1,4 +1,4 @@
-import os
+import os, sys
 import json
 import torch
 import numpy as np
@@ -7,6 +7,7 @@ from tqdm import tqdm
 from torch.utils.data import DataLoader
 
 # Project imports
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from src.pathology.config import get_cfg
 from src.pathology.data import ToothNPYDataset
 from src.pathology.models import GaussianDiffusion, UNet3D_Eps
@@ -27,7 +28,7 @@ def load_model_from_checkpoint(checkpoint_path, device, config):
     Rebuilds the model and loads weights from a checkpoint.
     """
     print(f"[Inference] Loading model from {checkpoint_path}...")
-    checkpoint = torch.load(checkpoint_path, map_location=device)
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
     
     # Reconstruct Model Architecture
     # We use the config passed in (which should match training config ideally)
@@ -99,7 +100,7 @@ def main():
     
     set_seed()
 
-    checkpoint_path = args.checkpoint_path
+    checkpoint_path = args.checkpoint
 
     # Override plots dir for inference results 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -207,7 +208,7 @@ def main():
     # Use args.eval_samples to control how many samples to evaluate (or None for all)
     # Create a config override if needed
     args.eval_samples = getattr(args, "eval_samples", None) # Evaluate all
-    ensure_dir(args.plots_dir)
+    ensure_dir(args.output_dir)
     uncertainty_estimator = UncertaintyEstimator(n_samples=50)
 
     results = evaluate_anomaly_detection(

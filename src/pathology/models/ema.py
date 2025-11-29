@@ -13,6 +13,7 @@ class EMA(nn.Module):
     @torch.no_grad()
     def update(self):
         for k, v in self.model.state_dict().items():
+            v = v.to(self.shadow[k].device)
             if v.dtype.is_floating_point:
                 self.shadow[k].lerp_(v, 1.0 - self.decay)
             else:

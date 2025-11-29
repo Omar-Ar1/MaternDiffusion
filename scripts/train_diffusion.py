@@ -114,12 +114,6 @@ def main():
     train_transforms = Compose([geo_transforms, intensity_transforms])
 
     # 3. Datasets & Loaders
-    init_ddp()
-    if dist.get_rank() == 0:
-        train_dataset, val_dataset, pathology_test_dataset = init_datasets(args, train_transforms)
-    # Synchronize all ranks so JSON splits are written before others read
-    dist.barrier()
-
     # Train (Healthy Only)
     train_dataset = ToothNPYDataset(
         args.data_root, args.mask_root, 
@@ -187,7 +181,6 @@ def main():
     )
 
     # 4. Model Setup
-    device = "cuda" if torch.cuda.is_available() else "cpu"
     print("[Model] Initializing Diffusion Model...")
     unet = UNet3D_Eps(
         in_ch=1,
@@ -195,7 +188,7 @@ def main():
         ch_mult=(1, 2, 4, 4),
         mid_attn=True,
         time_dim=256
-    ).to(device)
+    )
     
     diffusion = GaussianDiffusion(
         unet,
