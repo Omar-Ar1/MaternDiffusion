@@ -223,7 +223,7 @@ def main():
     )
 
     # 6. Save Results
-    results_path = os.path.join(args.plots_dir, "final_metrics.json")
+    results_path = os.path.join(args.output_dir, "final_metrics.json")
     with open(results_path, "w") as f:
         json.dump(sanitize_json(results), f, indent=4)
     

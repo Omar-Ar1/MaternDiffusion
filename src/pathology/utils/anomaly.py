@@ -19,13 +19,17 @@ from pathology.utils.data_utils import parse_batch
 
 class ReconstructionErrorAnalyzer:
     """Computes and aggregates reconstruction error maps."""
-    def __init__(self, method='combined', ssim_weight=0.0, percentile_agg=95):
+    def __init__(self, method='combined', ssim_weight=0.3, percentile_agg=95):
         self.method = method
         self.ssim_weight = ssim_weight
         self.percentile_agg = percentile_agg
         self.ssim_module = SSIMLoss(spatial_dims=3, data_range=2.0, win_size=5)
         
     def compute_error_map(self, original, reconstruction, mask=None):
+        if mask is not None:
+            original = original * mask
+            reconstruction = reconstruction * mask
+
         if self.method == 'mae':
             error_map = torch.abs(original - reconstruction)
         elif self.method == 'mse':
@@ -39,8 +43,7 @@ class ReconstructionErrorAnalyzer:
         else:
             raise ValueError(f"Unknown method: {self.method}")
         
-        if mask is not None:
-            error_map = error_map * mask
+
         return error_map
 
     def _compute_local_ssim(self, x, y):
@@ -281,8 +284,6 @@ class PathologyDetectionEvaluator:
     
     def _plot_pr_curve(self, recall, precision, auprc, std_precision):
         """Plot and save Precision-Recall curve."""
-
-        
         plt.figure(figsize=(8, 6))
         plt.plot(recall, precision, 'b-', linewidth=2, label=f'PR (AUC={auprc:.3f})')
         plt.fill_between(recall, precision - std_precision, precision + std_precision, color='blue', alpha=0.2, label='±1 std')
@@ -469,7 +470,7 @@ def evaluate_anomaly_detection(model, healthy_val_loader, healthy_loader, pathol
     threshold = calibrator.calibrate(h_val_scores)
     
     # 3. Calculate Metrics
-    save_dir = getattr(config, 'plots_dir', 'plots')
+    save_dir = getattr(config, 'output_dir', 'plots')
     if epoch is not None: save_dir = os.path.join(save_dir, f"epoch_{epoch}")
     ensure_dir(save_dir)
     
@@ -503,20 +504,27 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
 
         for batch in loader:
             x, mask, tid, info = parse_batch(batch, device)
-
+            scores, err_maps, x_recons = compute_anomaly_score(
+                model, x, t_star, tid,
+                mask=mask if getattr(config, 'use_mask_for_scoring', True) else None,
+                metric=getattr(config, 'anomaly_metric', 'combined'),
+                return_map=True
+            )
             if count >= 20:
                 break
             
             for i in range(len(x)):
-                score, err_map, x_recon = compute_anomaly_score(
-                    model, x[i:i+1], t_star, tid[i:i+1], mask=None, return_map=True
-                )
+                score = scores[i: i+1]
+                err_map = err_maps[i: i+1]
+                x_recon = x_recons[i: i+1]
+
                 pred = "pathology" if score >= threshold else "healthy"
                 if pred != label:
                     continue
                 
                 count += 1
-
+                if count >= 20:
+                    break
                 # Compute Uncertainty if estimator provided
                 unc_map = None
                 if unc_estimator:
