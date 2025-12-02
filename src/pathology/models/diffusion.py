@@ -195,7 +195,7 @@ class GaussianDiffusion(nn.Module):
     
     @torch.no_grad()
     def ddim_sample(self, shape, device, x_t=None, tooth_id=None, start_t=None, 
-                    ddim_steps=50, eta=0.00):
+                    ddim_steps=50, eta=0.00, score_field=False):
         """DDIM sampling for faster generation."""
         if start_t is None:
             start_t = self.timesteps - 1
@@ -207,7 +207,8 @@ class GaussianDiffusion(nn.Module):
         c = start_t // ddim_steps
         ddim_timesteps = np.asarray(list(range(0, start_t + 1, c))) + 1
         ddim_timesteps[-1] = start_t
-        
+        scores = []
+
         for i in reversed(range(len(ddim_timesteps))):
             t_curr = ddim_timesteps[i]
             t_prev = ddim_timesteps[i - 1] if i > 0 else 0
@@ -219,7 +220,10 @@ class GaussianDiffusion(nn.Module):
             
             alpha_bar_curr = self.alphas_cumprod[t_curr]
             alpha_bar_prev = self.alphas_cumprod[t_prev] if t_prev > 0 else torch.tensor(1.0)
-            
+
+            if score_field:
+                scores.append(- eps / torch.sqrt(1 - alpha_bar_curr[i]))
+
             sigma = eta * torch.sqrt(
                 (1 - alpha_bar_prev) / (1 - alpha_bar_curr) *
                 (1 - alpha_bar_curr / alpha_bar_prev)
@@ -236,6 +240,9 @@ class GaussianDiffusion(nn.Module):
                 noise = 0
             
             x_t = mean_pred + sigma * noise
+        
+        if score_field:
+            return x_t.clamp(-1.0, 1.0), scores
         
         return x_t.clamp(-1.0, 1.0)
     

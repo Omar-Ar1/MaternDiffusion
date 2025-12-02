@@ -374,9 +374,10 @@ def compute_anomaly_score(model, x, t_star=None, tooth_id=None, mask=None,
         
         # Denoise (Reconstruct)
         with autocast(device_type="cuda", enabled=True, dtype=torch.bfloat16):
-            x_hat = model.ddim_sample(
+            x_hat, score_field = model.ddim_sample(
                 shape=x.shape, device=device, x_t=x_t, tooth_id=tooth_id,
-                start_t=t_star, ddim_steps=max(1, t_star // 5)
+                start_t=t_star, ddim_steps=max(1, t_star // 5),
+                score_field=True
             )
     else: # VAE
         x_hat, _, _ = model(x, tooth_id)
@@ -389,7 +390,7 @@ def compute_anomaly_score(model, x, t_star=None, tooth_id=None, mask=None,
     score = analyzer.aggregate_score(error_map, mask)
     
     if return_map:
-        return score, error_map, x_hat
+        return score, score_field, error_map, x_hat
     return score
 
 @torch.no_grad()
@@ -491,20 +492,20 @@ def evaluate_anomaly_detection(model, healthy_val_loader, healthy_loader, pathol
     # 4. Visualize (Main Process Only)
     if is_main_process():
         _save_visuals(model, pathology_loader, device, config, t_star, save_dir, 
-                      threshold, uncertainty_estimator, "pathology")
+                      threshold, uncertainty_estimator, "pathology", plot_scores=True)
         _save_visuals(model, healthy_loader, device, config, t_star, save_dir, 
-                      threshold, uncertainty_estimator, "healthy")
+                      threshold, uncertainty_estimator, "healthy", plot_scores=True)
 
     return {'metrics': metrics, 'pathology_breakdown': path_breakdown}
 
-def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, unc_estimator, label):
+def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, unc_estimator, label, plot_scores=False):
     """Helper to save visualizations with optional uncertainty, masked to ROI and max-error slice."""
     try:
         count = 0
 
         for batch in loader:
             x, mask, tid, info = parse_batch(batch, device)
-            scores, err_maps, x_recons = compute_anomaly_score(
+            pathology_scores, score_fields, err_maps, x_recons = compute_anomaly_score(
                 model, x, t_star, tid,
                 mask=mask if getattr(config, 'use_mask_for_scoring', True) else None,
                 metric=getattr(config, 'anomaly_metric', 'combined'),
@@ -514,9 +515,10 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                 break
             
             for i in range(len(x)):
-                score = scores[i: i+1]
+                score = pathology_scores[i: i+1]
                 err_map = err_maps[i: i+1]
                 x_recon = x_recons[i: i+1]
+                sf_list = score_fields[i] if score_fields is not None else []
 
                 pred = "pathology" if score >= threshold else "healthy"
                 if pred != label:
@@ -604,6 +606,31 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                 plt.savefig(os.path.join(save_dir, f"{label}_{count}.png"))
                 plt.close()
 
+                # --- Score field plots (separate figure) ---
+                if plot_scores and len(sf_list) > 0:
+                    rows = len(sf_list)
+                    fig, axs = plt.subplots(rows, 1, figsize=(6, 4*rows))
+                    if rows == 1:
+                        axs = [axs]
+
+                    for j, sf_vol in enumerate(sf_list):
+                        # Choose slice (e.g. axial mid)
+                        mid_axial = sf_vol.shape[1] // 2
+                        sf_slice = sf_vol[:, mid_axial]  # assume sf_vol is [2,D,H,W]
+
+                        U = sf_slice[0].cpu().numpy()
+                        V = sf_slice[1].cpu().numpy()
+                        X, Y = np.meshgrid(np.arange(U.shape[1]), np.arange(U.shape[0]))
+
+                        axs[j].quiver(X, Y, U, V, angles="xy", scale_units="xy", scale=1)
+                        axs[j].set_title(f"Score Field timestep {j}")
+                        axs[j].axis('off')
+
+                    info_t = info[i] if info else ""
+                    plt.suptitle(f"{label.upper()} | Score Fields | {info_t}")
+                    plt.tight_layout()
+                    plt.savefig(os.path.join(save_dir, f"{label}_{count}_scorefields.png"))
+                    plt.close()
 
     except Exception as e:
         print(f"Visual save failed: {e}")
