@@ -219,7 +219,7 @@ def main():
         device,
         args,
         best_t,
-        uncertainty_estimator=uncertainty_estimator
+        uncertainty_estimator=uncertainty_estimator if args.use_uncertainty else None
     )
 
     # 6. Save Results

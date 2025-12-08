@@ -222,7 +222,8 @@ class GaussianDiffusion(nn.Module):
             alpha_bar_prev = self.alphas_cumprod[t_prev] if t_prev > 0 else torch.tensor(1.0)
 
             if score_field:
-                scores.append(- eps / torch.sqrt(1 - alpha_bar_curr[i]))
+                if i == 0 or i == len(ddim_timesteps) // 2:
+                    scores.append(-eps / torch.sqrt(1 - alpha_bar_curr))
 
             sigma = eta * torch.sqrt(
                 (1 - alpha_bar_prev) / (1 - alpha_bar_curr) *

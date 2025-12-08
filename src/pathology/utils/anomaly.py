@@ -1,6 +1,8 @@
 import os
 import torch
+from torch.nn.functional import conv3d
 import numpy as np
+import math
 import matplotlib.pyplot as plt
 from monai.losses import SSIMLoss
 from sklearn.metrics import (
@@ -8,10 +10,13 @@ from sklearn.metrics import (
     average_precision_score, confusion_matrix, f1_score
 )
 from torch.amp import autocast
+import torch.nn.functional as F
 from tqdm import tqdm
 
 from pathology.utils.common import is_main_process, ensure_dir
 from pathology.utils.data_utils import parse_batch
+
+
 
 # =============================================================
 # 1. Reconstruction Error Logic
@@ -24,12 +29,16 @@ class ReconstructionErrorAnalyzer:
         self.ssim_weight = ssim_weight
         self.percentile_agg = percentile_agg
         self.ssim_module = SSIMLoss(spatial_dims=3, data_range=2.0, win_size=5)
-        
+        self.enable_smoothing = True           # default OFF
+        self.smoothing_sigma = 1.0              # in voxels
+        self.smoothing_kernel_size = 5          # odd number
+
     def compute_error_map(self, original, reconstruction, mask=None):
         if mask is not None:
             original = original * mask
             reconstruction = reconstruction * mask
 
+        # 1. Compute raw error map
         if self.method == 'mae':
             error_map = torch.abs(original - reconstruction)
         elif self.method == 'mse':
@@ -42,7 +51,21 @@ class ReconstructionErrorAnalyzer:
             error_map = mae + self.ssim_weight * ssim_loss
         else:
             raise ValueError(f"Unknown method: {self.method}")
-        
+
+        # 2. Optional Gaussian smoothing (local averaging)
+        if self.enable_smoothing:
+            kernel = self._gaussian_kernel_3d(
+                sigma=self.smoothing_sigma,
+                kernel_size=self.smoothing_kernel_size,
+                device=error_map.device
+            )
+            # expected shape: (B, 1, D, H, W)
+            if error_map.dim() == 3:
+                error_map = error_map.unsqueeze(0).unsqueeze(0)
+            elif error_map.dim() == 4:
+                error_map = error_map.unsqueeze(1)
+
+            error_map = conv3d(error_map, kernel, padding=self.smoothing_kernel_size//2)
 
         return error_map
 
@@ -75,6 +98,23 @@ class ReconstructionErrorAnalyzer:
             
             scores.append(score.item())
         return torch.tensor(scores, device=error_map.device)
+    
+    def _gaussian_kernel_3d(self, sigma, kernel_size, device):
+        """
+        Returns a 3D Gaussian convolution kernel of shape (1,1,K,K,K)
+        """
+        # Ensure odd kernel size
+        assert kernel_size % 2 == 1
+        
+        k = kernel_size // 2
+        x = torch.arange(-k, k+1, device=device)
+        y = torch.arange(-k, k+1, device=device)
+        z = torch.arange(-k, k+1, device=device)
+        xx, yy, zz = torch.meshgrid(x, y, z, indexing="ij")
+        
+        kernel = torch.exp(-(xx**2 + yy**2 + zz**2) / (2*sigma**2))
+        kernel = kernel / kernel.sum()
+        return kernel[None, None, :, :, :]  # shape (1,1,K,K,K)
 
 # =============================================================
 # 2. Threshold Calibration
@@ -356,7 +396,7 @@ class PathologyDetectionEvaluator:
 
 @torch.no_grad()
 def compute_anomaly_score(model, x, t_star=None, tooth_id=None, mask=None, 
-                         metric='combined', return_map=False):
+                         metric='combined', return_map=False, vmax=0.0):
     """
     Unified anomaly scoring for VAE and Diffusion.
     """
@@ -385,13 +425,14 @@ def compute_anomaly_score(model, x, t_star=None, tooth_id=None, mask=None,
     # 2. Compute Error Map
     analyzer = ReconstructionErrorAnalyzer(method=metric)
     error_map = analyzer.compute_error_map(x, x_hat, mask)
+    vmax = max(vmax, torch.quantile(error_map.flatten(), 0.99).item())
     
     # 3. Aggregate Score
     score = analyzer.aggregate_score(error_map, mask)
     
     if return_map:
         return score, score_field, error_map, x_hat
-    return score
+    return score, vmax
 
 @torch.no_grad()
 def find_optimal_t_star(model, healthy_loader, pathology_loader, device, config,
@@ -409,9 +450,9 @@ def find_optimal_t_star(model, healthy_loader, pathology_loader, device, config,
     print("Searching for optimal t*...")
     for t in t_range:
         # Get scores for healthy subset
-        h_scores = _collect_scores(model, healthy_loader, device, config, t, limit=n_samples)
+        h_scores, _ = _collect_scores(model, healthy_loader, device, config, t, limit=n_samples)
         # Get scores for pathology subset
-        p_scores = _collect_scores(model, pathology_loader, device, config, t, limit=n_samples)
+        p_scores, _ = _collect_scores(model, pathology_loader, device, config, t, limit=n_samples)
         
         if len(h_scores) == 0 or len(p_scores) == 0: continue
 
@@ -430,21 +471,22 @@ def find_optimal_t_star(model, healthy_loader, pathology_loader, device, config,
             
     return best_t, best_sep
 
-def _collect_scores(model, loader, device, config, t_star=None, limit=None):
+def _collect_scores(model, loader, device, config, t_star=None, limit=None, anomaly_vmax=0.0):
     scores = []
     count = 0
     for batch in loader:
         if limit and count >= limit: break
         x, mask, tid, _ = parse_batch(batch, device)
         
-        batch_scores = compute_anomaly_score(
+        batch_scores, anomaly_vmax = compute_anomaly_score(
             model, x, t_star=t_star, tooth_id=tid, 
             mask=mask if getattr(config, 'use_mask_for_scoring', True) else None,
-            metric=getattr(config, 'anomaly_metric', 'combined')
+            metric=getattr(config, 'anomaly_metric', 'combined'),
+            vmax=anomaly_vmax
         )
         scores.extend(batch_scores.cpu().tolist())
         count += len(x)
-    return scores
+    return scores, anomaly_vmax
 
 @torch.no_grad()
 def evaluate_anomaly_detection(model, healthy_val_loader, healthy_loader, pathology_loader, device, config, 
@@ -459,9 +501,9 @@ def evaluate_anomaly_detection(model, healthy_val_loader, healthy_loader, pathol
     # 1. Collect Scores
     limit = getattr(config, 'eval_samples', None)
     
-    h_val_scores = _collect_scores(model, healthy_val_loader, device, config, t_star, limit)
-    h_scores = _collect_scores(model, healthy_loader, device, config, t_star, limit)
-    p_scores = _collect_scores(model, pathology_loader, device, config, t_star, limit)
+    h_val_scores, _ = _collect_scores(model, healthy_val_loader, device, config, t_star, limit)
+    h_scores, anomaly_vmax = _collect_scores(model, healthy_loader, device, config, t_star, limit)
+    p_scores, anomaly_vmax = _collect_scores(model, pathology_loader, device, config, t_star, limit, anomaly_vmax)
     
     all_scores = p_scores + h_scores
     all_labels = [1]*len(p_scores) + [0]*len(h_scores) 
@@ -492,13 +534,13 @@ def evaluate_anomaly_detection(model, healthy_val_loader, healthy_loader, pathol
     # 4. Visualize (Main Process Only)
     if is_main_process():
         _save_visuals(model, pathology_loader, device, config, t_star, save_dir, 
-                      threshold, uncertainty_estimator, "pathology", plot_scores=True)
+                      threshold, uncertainty_estimator, "pathology", vmax=anomaly_vmax, plot_scores=True)
         _save_visuals(model, healthy_loader, device, config, t_star, save_dir, 
-                      threshold, uncertainty_estimator, "healthy", plot_scores=True)
+                      threshold, uncertainty_estimator, "healthy", vmax=anomaly_vmax, plot_scores=True)
 
     return {'metrics': metrics, 'pathology_breakdown': path_breakdown}
 
-def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, unc_estimator, label, plot_scores=False):
+def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, unc_estimator, label, vmax, plot_scores=False):
     """Helper to save visualizations with optional uncertainty, masked to ROI and max-error slice."""
     try:
         count = 0
@@ -518,8 +560,7 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                 score = pathology_scores[i: i+1]
                 err_map = err_maps[i: i+1]
                 x_recon = x_recons[i: i+1]
-                sf_list = score_fields[i] if score_fields is not None else []
-
+                sf_list = [score_fields[timestep][i] for timestep in range(len(score_fields))]
                 pred = "pathology" if score >= threshold else "healthy"
                 if pred != label:
                     continue
@@ -530,7 +571,8 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                 # Compute Uncertainty if estimator provided
                 unc_map = None
                 if unc_estimator:
-                    unc_map, _ = unc_estimator.estimate(model, x[i:i+1], tid[i:i+1], device, t_star)
+                    tooth = None if not tid else tid[i: i+1]
+                    unc_map, _ = unc_estimator.estimate(model, x[i:i+1], tooth, device, t_star)
 
                 # --- Masked maps ---
                 mask_i = mask[i].squeeze(0)  # shape [D,H,W]
@@ -559,7 +601,8 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                     ax_row[1].imshow(slice_recon.cpu(), cmap='gray')
                     ax_row[1].set_title(f"{title_prefix} Recon"); ax_row[1].axis('off')
 
-                    im_err = ax_row[2].imshow(slice_err.cpu(), cmap='hot')
+                    im_err = ax_row[2].imshow(slice_err.cpu(), cmap='hot',
+                                              vmin=0.0, vmax=vmax)
                     ax_row[2].set_title(f"{title_prefix} Error (S={score.item():.2f})"); ax_row[2].axis('off')
                     fig.colorbar(im_err, ax=ax_row[2], fraction=0.046, pad=0.04)
 
@@ -612,25 +655,39 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                     fig, axs = plt.subplots(rows, 1, figsize=(6, 4*rows))
                     if rows == 1:
                         axs = [axs]
-
                     for j, sf_vol in enumerate(sf_list):
-                        # Choose slice (e.g. axial mid)
-                        mid_axial = sf_vol.shape[1] // 2
-                        sf_slice = sf_vol[:, mid_axial]  # assume sf_vol is [2,D,H,W]
+                        # sf_vol: (1, D, H, W)
+                        D = sf_vol.shape[1]
+                        mid_axial = D // 2
+                        sf_slice = sf_vol[0, mid_axial].float()  # (H, W)
 
-                        U = sf_slice[0].cpu().numpy()
-                        V = sf_slice[1].cpu().numpy()
-                        X, Y = np.meshgrid(np.arange(U.shape[1]), np.arange(U.shape[0]))
+                        # finite differences
+                        grad_y = F.pad(sf_slice[1:, :] - sf_slice[:-1, :], (0, 0, 1, 0))
+                        grad_x = F.pad(sf_slice[:, 1:] - sf_slice[:, :-1], (1, 0, 0, 0))
 
-                        axs[j].quiver(X, Y, U, V, angles="xy", scale_units="xy", scale=1)
-                        axs[j].set_title(f"Score Field timestep {j}")
+                        U = grad_x.cpu().numpy()
+                        V = grad_y.cpu().numpy()
+
+                        H, W = U.shape
+                        X, Y = np.meshgrid(np.arange(W), np.arange(H))
+
+                        # downsample for readability
+                        step = 4
+                        X_ds = X[::step, ::step]
+                        Y_ds = Y[::step, ::step]
+                        U_ds = U[::step, ::step]
+                        V_ds = V[::step, ::step]
+
+                        axs[j].quiver(X_ds, Y_ds, U_ds, V_ds, angles="xy", scale_units="xy", scale=1)
+                        axs[j].set_title(f"Score Field (grad of scalar) timestep {j}")
+                        axs[j].invert_yaxis()
                         axs[j].axis('off')
 
-                    info_t = info[i] if info else ""
                     plt.suptitle(f"{label.upper()} | Score Fields | {info_t}")
                     plt.tight_layout()
                     plt.savefig(os.path.join(save_dir, f"{label}_{count}_scorefields.png"))
                     plt.close()
+
 
     except Exception as e:
         print(f"Visual save failed: {e}")

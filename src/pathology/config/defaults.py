@@ -92,6 +92,7 @@ def get_inference_parser():
     parser.add_argument("--checkpoint", type=str, required=True, help="Path to model weights (.pt or .ckpt)")
     parser.add_argument("--batch_size", type=int, default=4, help="Inference batch size")
     parser.add_argument("--output_dir", type=str, default="inference_results")
+    parser.add_argument("--eval_samples", type=int, default=None, help="Limit samples for periodic eval")
     
     # Evaluation Controls
     parser.add_argument("--threshold", type=float, default=None, help="Manual threshold override")
