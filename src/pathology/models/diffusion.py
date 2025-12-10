@@ -8,7 +8,7 @@ import numpy as np
 import argparse
 
 from .common import *
-from ..utils import CachedSimplexNoise, AsyncSimplexNoise
+
 
 # =============================================================
 # Gaussian Diffusion (DDPM)
@@ -55,6 +55,7 @@ class GaussianDiffusion(nn.Module):
 
         if noise_type in ["simplex_raw", "simplex_raw_gauss", "simplex_fbm", "simplex_fbm_gauss"]:
             print("[GaussianDiffusion] Initializing AsyncSimplexNoise...")
+            from ..utils.simplex_noise import AsyncSimplexNoise
             self.noise_generator = AsyncSimplexNoise(
                 noise=noise_type,
                 shape=noise_args.get('shape', (64, 64, 32)),

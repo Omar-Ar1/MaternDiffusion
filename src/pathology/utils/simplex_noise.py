@@ -35,9 +35,9 @@ import time
 from typing import Tuple, Optional
 from scipy.special import erfinv
 from scipy.stats import rankdata
-import noise
-from fastsimplex import  noise3
-
+#from fastsimplex import noise3
+from opensimplex import noise3
+import opensimplex
 # ============================================================================
 # Core Noise Generation Functions (Optimized)
 # ============================================================================
@@ -79,7 +79,7 @@ def snoise3_fbm_3d_vectorized_bis(
     x_flat = x_coords.ravel()
     y_flat = y_coords.ravel()
     z_flat = z_coords.ravel()
-
+    
     # Create a vectorized version of noise.snoise3
     vectorized_snoise3 = np.vectorize(
         lambda x_val, y_val, z_val: noise.pnoise3(
@@ -133,7 +133,7 @@ def snoise3_fbm_3d_vectorized(
     z = torch.linspace(-1, 1, 32)
     X, Y, Z = torch.meshgrid(x, y, z, indexing="ij")
 
-    noise = noise3(X, Y, Z, octaves=octaves, persistence=gain, lacunarity=lacunarity, seed=seed)
+    noise = noise.pnoise3(X, Y, Z, octaves=octaves, persistence=gain, lacunarity=lacunarity, seed=seed)
 
     return noise
 
@@ -159,54 +159,65 @@ def gaussianize_fast(field: torch.Tensor, device: str = "cuda") -> torch.Tensor:
     return z.reshape(original_shape)
 
 
+from opensimplex import noise3
+import opensimplex
 
 def snoise3_raw(X, Y, Z, seed=0):
     """Raw simplex noise (1 octave)."""
-    return noise3(X, Y, Z, octaves=1, persistence=1.0, lacunarity=1.0, seed=seed)
+    opensimplex.seed(seed)
+    return noise3(X, Y, Z)
+
+
 
 def snoise3_fractal_3d(
     D, H, W,
-    feature_size=64.0, # RENAMED: Corresponds to 'frequency' in simplex.py (wavelength)
+    feature_size=64.0,
     octaves=6,
-    gamma=0.8,         # Corresponds to 'persistence' in simplex.py
+    gamma=0.8,
     seed=0,
     device="cuda"
 ):
     """
-    Corrected 3D fractal Simplex noise matching AnoDDPM logic.
+    Corrected 3D fractal Simplex noise using 1D coordinate inputs.
     """
-    # 1. Use pixel coordinates (0 to H) instead of -1 to 1
-    # This matches simplex.py: "z, y, x = [np.arange(0, end) for end in shape]"
-    x_idx = torch.arange(D, device=device, dtype=torch.float32)
-    y_idx = torch.arange(H, device=device, dtype=torch.float32)
-    z_idx = torch.arange(W, device=device, dtype=torch.float32)
+    # 1. Setup 1D Coordinate Arrays (NOT Meshgrids)
+    # Using specific names to avoid confusion:
+    # d_idx corresponds to Depth (D)
+    # h_idx corresponds to Height (H)
+    # w_idx corresponds to Width (W)
+    d_idx = np.arange(0, D, dtype=np.float32)
+    h_idx = np.arange(0, H, dtype=np.float32)
+    w_idx = np.arange(0, W, dtype=np.float32)
 
-    X, Y, Z = torch.meshgrid(x_idx, y_idx, z_idx, indexing="ij")
-
-    fbm = torch.zeros_like(X)
-
-    # Current frequency (wavelength) starts at the base feature size
+    # Initialize output volume
+    # We use temporary storage on CPU because opensimplex runs on CPU
+    fbm = np.zeros((D, H, W), dtype=np.float32)
+    
     current_feature_size = feature_size
     amplitude = 1.0
 
-    # Manual octave summation
+    # 2. Loop over octaves
     for i in range(octaves):
-        # Matches simplex.py logic:
-        # noise += amplitude * noise3array(x / frequency, ...)
-
-        fbm += amplitude * snoise3_raw(
-            X / current_feature_size,
-            Y / current_feature_size,
-            Z / current_feature_size,
-            seed + i
+        # Create a specific noise instance for this octave
+        noise_generator = opensimplex.OpenSimplex(seed=seed + i)
+        
+        # 3. Pass 1D arrays directly
+        # internal signature is noise3array(x, y, z)
+        # It returns shape (z.size, y.size, x.size)
+        # So we map: x=w_idx, y=h_idx, z=d_idx to get shape (D, H, W)
+        noise_layer = noise_generator.noise3array(
+            x=w_idx / current_feature_size, 
+            y=h_idx / current_feature_size, 
+            z=d_idx / current_feature_size
         )
 
-        # Matches simplex.py: frequency /= 2 (so coordinates get larger, features get smaller)
-        # amplitude *= persistence
+        fbm += amplitude * noise_layer
+
+        # Update fractal parameters
         current_feature_size /= 2.0
         amplitude *= gamma
 
-    return fbm
+    return torch.from_numpy(fbm).float().to(device)
 
 def generate_single_noise(
     D: int, H: int, W: int,
@@ -433,8 +444,10 @@ class AsyncSimplexNoise:
         
         # Pre-fill queue
         print(f"[AsyncSimplexNoise] Pre-filling queue...")
-        time.sleep(2)  # Give workers time to generate
-        print(f"[AsyncSimplexNoise] Queue filled: {self.queue.qsize()}/{queue_size}")
+        while self.queue.qsize() < queue_size:
+            print(f"[AsyncSimplexNoise] Queue filling: {self.queue.qsize()}/{queue_size}")
+            time.sleep(0.5)
+        print("[AsyncSimplexNoise] Queue filled!")
     
     def _get_next_seed(self) -> int:
         """Thread-safe seed counter."""
@@ -455,6 +468,7 @@ class AsyncSimplexNoise:
                 # Generate one batch
                 batch = []
                 for _ in range(self.batch_size):
+                    print(f"[Worker] Generating noise with seed={seed}")
                     seed = self._get_next_seed()
                     noise = generate_single_noise(
                         *self.shape,
@@ -678,5 +692,3 @@ def benchmark_noise_generators(
     print(f"{'='*70}\n")
 
     
-if __name__ == '__main__':
-    benchmark_noise_generators(device="cuda")

@@ -129,7 +129,8 @@ def get_cfg(args_list=None, mode="train"):
         'base_freq': args.base_freq,
         'seed_offset': args.seed_offset,
         'noise_batch_size': args.noise_batch_size,
-        'queue_size': args.queue_size
+        'queue_size': args.queue_size,
+        'num_workers': args.num_workers,
     }
     
     return args

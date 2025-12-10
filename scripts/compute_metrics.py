@@ -7,11 +7,10 @@ from tqdm import tqdm
 from torch.utils.data import DataLoader, TensorDataset
 from torch.amp import autocast
 # Project imports
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-from src.pathology.config import get_cfg
-from src.pathology.data import ToothNPYDataset
-from src.pathology.models import GaussianDiffusion, UNet3D_Eps
-from src.pathology.utils import (
+from pathology.config import get_cfg
+from pathology.data import ToothNPYDataset
+from pathology.models import GaussianDiffusion, UNet3D_Eps
+from pathology.utils import (
     evaluate_anomaly_detection,
     sanitize_json,
     ensure_dir,
@@ -258,6 +257,42 @@ def load_model_from_checkpoint(checkpoint_path, device, config):
     diffusion.model.eval()
     return diffusion
 
+def compute_fid(real_loader, model, fid_calculator, best_t=250, device="cuda"):
+
+    # Generate reconstructions and store both real + fake volumes
+    real_volumes = []
+    recon_volumes = []
+
+    print("[Inference] Generating reconstructions on healthy test set...")
+    for batch in tqdm(real_loader, desc="Generating Reconstructions"):
+        volume, mask, tooth_id, _ = parse_batch(batch, device=device)  # volume: (B,1,D,H,W)
+        volume = volume.to(device)
+        mask = mask.to(device) if mask is not None else None
+        if tooth_id is not None:
+            tooth_id = tooth_id.to(device)
+
+        with torch.no_grad():
+            with autocast(device_type="cuda", enabled=True, dtype=torch.bfloat16):
+                x_recon = model.ddim_sample(
+                    shape=volume.shape, x_t=volume, device=device, tooth_id=tooth_id, start_t=best_t, ddim_steps=max(1, best_t // 5)
+                )  # (B,1,D,H,W)
+
+        real_volumes.append(volume.cpu())
+        recon_volumes.append(x_recon.cpu())
+
+    real_volumes = torch.cat(real_volumes, dim=0)  # (N,1,D,H,W)
+    recon_volumes = torch.cat(recon_volumes, dim=0)  # (N,1,D,H,W)
+
+    print(f"[Inference] Collected {real_volumes.shape[0]} real volumes and "
+          f"{recon_volumes.shape[0]} recon volumes for FID.")
+
+    print("[FID] Computing 3D FID in DINOv3 feature space...")
+    fid_score = fid_calculator.compute_fid(
+        real_volumes=real_volumes,
+        fake_volumes=recon_volumes,
+        batch_size=4,
+    )
+    return fid_score
 
 def main():
     args = get_cfg(mode="inference")
@@ -289,17 +324,17 @@ def main():
     )
 
     # (Optional) healthy val dataset for t* search if you actually implement it
-    healthy_val_dataset = ToothNPYDataset(
+    pathology_dataset = ToothNPYDataset(
         args.data_root,
         args.mask_root,
         shape=args.shape,
         split="val",
         val_ratio=0.15,
         test_ratio=0.15,
-        healthy=True,
+        healthy=False,
     )
-    healthy_val_loader = DataLoader(
-        healthy_val_dataset,
+    pathology_loader = DataLoader(
+        pathology_dataset,
         batch_size=args.batch_size,
         shuffle=False,
         num_workers=args.num_workers,
@@ -319,35 +354,8 @@ def main():
 
     ensure_dir(args.output_dir)
     args.eval_samples = getattr(args, "eval_samples", None)
-
-    # Generate reconstructions and store both real + fake volumes
-    real_volumes = []
-    recon_volumes = []
-
-    print("[Inference] Generating reconstructions on healthy test set...")
-    for batch in tqdm(healthy_loader, desc="Generating Reconstructions"):
-        volume, mask, tooth_id = parse_batch(batch)  # volume: (B,1,D,H,W)
-        volume = volume.to(device)
-        mask = mask.to(device) if mask is not None else None
-        if tooth_id is not None:
-            tooth_id = tooth_id.to(device)
-
-        with torch.no_grad():
-            with autocast(device_type="cuda", enabled=True, dtype=torch.bfloat16):
-                x_recon = model.ddim_sample(
-                    volume, tooth_id=tooth_id, mask=mask, t_star=best_t, ddim_steps=max(1, best_t // 5)
-                )  # (B,1,D,H,W)
-
-        real_volumes.append(volume.cpu())
-        recon_volumes.append(x_recon.cpu())
-
-    real_volumes = torch.cat(real_volumes, dim=0)  # (N,1,D,H,W)
-    recon_volumes = torch.cat(recon_volumes, dim=0)  # (N,1,D,H,W)
-
-    print(f"[Inference] Collected {real_volumes.shape[0]} real volumes and "
-          f"{recon_volumes.shape[0]} recon volumes for FID.")
-
     # DINOv3 encoder
+
     # You can switch to another DINOv3 backbone if you prefer
     dinov3_model_name = "vit_base_patch16_dinov3.lvd1689m"
 
@@ -360,15 +368,26 @@ def main():
 
     fid_calculator = FID3DCalculator(volume_encoder=volume_encoder, device=device)
 
-    print("[FID] Computing 3D FID in DINOv3 feature space...")
-    fid_score = fid_calculator.compute_fid(
-        real_volumes=real_volumes,
-        fake_volumes=recon_volumes,
-        batch_size=4,
+
+    fid_score = compute_fid(
+        real_loader=healthy_loader,
+        model=model,
+        fid_calculator=fid_calculator,
+        device=device,
+        best_t=best_t,
     )
 
-    print(f"[FID] 3D FID (DINOv3, slice-averaged per volume): {fid_score:.4f}")
+    print(f"[FID] 3D FID for Healthy Data (DINOv3, slice-averaged per volume): {fid_score:.4f}")
 
+    fid_score = compute_fid(
+        real_loader=pathology_loader,
+        model=model,
+        fid_calculator=fid_calculator,
+        device=device,
+        best_t=best_t,
+    )
+
+    print(f"[FID] 3D FID for Pathological Data (DINOv3, slice-averaged per volume): {fid_score:.4f}")
 
 if __name__ == "__main__":
     print('Starting FID computation script...')

@@ -5,7 +5,8 @@ import torch
 import math
 import torch.nn.functional as F
 
-def matern_kernel_3d(size: tuple, length_scale: float, smoothness: float = 1.5, device: str = "cuda") -> torch.Tensor:
+
+def matern_kernel_3d(size: tuple, length_scale: float, smoothness: float = 1.5, device: str = "cuda"):
     """
     Calculates a 3D Matérn kernel.
 
@@ -66,10 +67,6 @@ def matern_kernel_3d(size: tuple, length_scale: float, smoothness: float = 1.5, 
     kernel /= kernel.sum()
 
     return kernel
-
-import torch
-import torch.nn.functional as F
-
 
 class MaternNoise3D:
     """

@@ -1,4 +1,6 @@
+print('Importing libraries...')
 import torch
+print('Loaded torch')
 from torch.fft import fftn
 import matplotlib.pyplot as plt
 import numpy as np
@@ -6,15 +8,14 @@ import math
 from typing import Optional
 import sys, os
 from pathlib import Path
-
-current_dir = Path.cwd()
-if current_dir.name == "notebooks":
-    sys.path.append(str(current_dir.parent))
-else:
-    sys.path.append(str(current_dir))
+print('Importing custom modules...')
+sys.path.append("/gpfs/workdir/arbiom/3D_Pathology_Detection")
+print('System Path added...')
 from src.pathology.utils.matern_noise import MaternNoise3D
 from src.pathology.utils.simplex_noise import generate_single_noise
 from src.pathology.data.dataset import ToothNPYDataset
+print('Project Modules Imported')
+import torch.fft as fft
 
 # ---------------------------
 # 1. Compute dataset PSD C_i
@@ -24,10 +25,15 @@ def compute_dataset_psd(dataloader, device="cuda"):
     count = 0
 
     for x0, mask, _ in dataloader:
-        x0 = x0 * mask    # apply mask
-        x0 = x0.to(device).float()          # [B, 1, D, H, W]
-        y = fftn(x0, dim=list(range(2, x0.ndim)))
-        power = (y.abs() ** 2)              # magnitude squared
+        x0 = x0.to(device).float()
+        
+        # 1. Compute FFT
+        y = fft.fftn(x0, dim=list(range(2, x0.ndim)))
+        
+        # 2. SHIFT DC to center so it aligns with radial_average assumption
+        y = fft.fftshift(y, dim=list(range(2, x0.ndim)))
+        
+        power = (y.abs() ** 2)
 
         if psd_sum is None:
             psd_sum = power.sum(dim=0)
@@ -36,8 +42,8 @@ def compute_dataset_psd(dataloader, device="cuda"):
 
         count += x0.size(0)
 
-    C = psd_sum / count                     # dataset PSD
-    return C                                # shape: [1, D, H, W]
+    C = psd_sum / count
+    return C
 
 # ---------------------------
 # 2. Compute PSD of Noise Dist
@@ -46,9 +52,18 @@ def compute_noise_psd(noise_generator, shape, device="cuda", n_batches=10, seed=
     psd_sum = None
     count = 0
 
-    for _ in range(n_batches):
-        eps = noise_generator(shape, seed=seed).to(device)
-        y = fftn(eps, dim=list(range(1, eps.ndim)))
+    for i in range(n_batches):
+        # Generate noise
+        eps = noise_generator(shape, seed=seed+i).to(device)
+        
+        # 3. NORMALIZE spatial variance to 1.0 for fair comparison
+        # (This ensures "color" is the only variable, not "loudness")
+        eps = (eps - eps.mean()) / (eps.std() + 1e-8)
+
+        # 4. FFT and Shift
+        y = fft.fftn(eps, dim=list(range(1, eps.ndim)))
+        y = fft.fftshift(y, dim=list(range(1, eps.ndim)))
+        
         power = (y.abs() ** 2)
 
         if psd_sum is None:
@@ -59,32 +74,49 @@ def compute_noise_psd(noise_generator, shape, device="cuda", n_batches=10, seed=
         count += 1
 
     Σ = psd_sum / count
-    return Σ                                # PSD of noise
-
+    return Σ
 # ---------------------------
 # 3. Radial frequency averaging for plots
 # ---------------------------
-
 def radial_average_3d(psd):
     psd = psd.squeeze().cpu().numpy()       # [D,H,W]
-
+    
     D, H, W = psd.shape
-    z, y, x = np.indices((D, H, W))
     center = np.array([D//2, H//2, W//2])
-    r = np.sqrt(((z - center[0])**2 +
-                 (y - center[1])**2 +
+    
+    # Generate grid of indices
+    z, y, x = np.indices((D, H, W))
+    
+    # Calculate radius from center
+    r = np.sqrt(((z - center[0])**2 + 
+                 (y - center[1])**2 + 
                  (x - center[2])**2))
-
+    
     r = r.astype(np.int32)
-    max_r = r.max()
-
+    
+    # 1. Sum of values (for Mean)
     radial_sum = np.bincount(r.ravel(), weights=psd.ravel())
+    
+    # 2. Sum of squared values (for Variance)
+    radial_sum_sq = np.bincount(r.ravel(), weights=(psd.ravel() ** 2))
+    
+    # 3. Count of pixels in each bin
     radial_count = np.bincount(r.ravel())
-
-    radial_profile = radial_sum / (radial_count + 1e-10)
-    freqs = np.arange(len(radial_profile))
-
-    return freqs, radial_profile
+    
+    # Avoid division by zero
+    radial_count = np.maximum(radial_count, 1) 
+    
+    # Compute Mean
+    mean_profile = radial_sum / radial_count
+    
+    # Compute Variance = E[x^2] - (E[x])^2
+    mom2 = radial_sum_sq / radial_count
+    var_profile = mom2 - (mean_profile ** 2)
+    std_profile = np.sqrt(np.maximum(var_profile, 0)) # clip negative float errors
+    
+    freqs = np.arange(len(mean_profile))
+    
+    return freqs, mean_profile, std_profile
 
 # ---------------------------
 # 4. Compute SNR curves for each noise for all timesteps
@@ -114,63 +146,103 @@ def analyze_snr_all_noises(
     volume_shape,
     device="cuda"
 ):
-
+    # 1. Compute Signal PSD
     C = compute_dataset_psd(dataloader, device)
-    generate_matern_noise = MaternNoise3D(
-        shape=volume_shape,
-        length_scale=10.0,
-        smoothness=1.5,
-        device="cuda"
-    )
+    
+    # Setup Generators (As before...)
+    generate_matern_noise = MaternNoise3D(shape=volume_shape, length_scale=10.0, smoothness=1.5, device=device)
+    
     noise_generators = {
-        "Gaussian": lambda shape, seed: torch.randn(shape, device=device, seed=seed),
-        "Gaussianized Simplex": lambda shape, seed: generate_single_noise(
-                *shape, simplex_variant="simplex_fbm_gauss", seed=seed
-            ),
-        "Matern": lambda shape, seed: generate_matern_noise.sample(
-                seed=seed
-            )
+        "Gaussian": lambda shape, seed: torch.randn(shape, device=device),
+        "Gaussianized Simplex": lambda shape, seed: generate_single_noise(*shape, simplex_variant="simplex_fbm_gauss", seed=seed),
+        "Matern": lambda shape, seed: generate_matern_noise.sample(seed=seed)
     }
 
-    results = {}
+    snr_results = {}
+    noise_psd_results = {} # NEW: Store raw PSDs
 
     for i, (noise_name, generator) in enumerate(noise_generators.items()):
         print(f"\nComputing PSD for noise: {noise_name}")
 
+        # Compute Noise PSD
         noise_psd = compute_noise_psd(
             noise_generator=generator,
             shape=volume_shape,
             device=device,
-            n_batches=100,
+            n_batches=100, # Higher is better for smooth curves
             seed=i,
         )
+        
+        # Store Raw Noise PSD
+        noise_psd_results[noise_name] = noise_psd
 
+        # Compute SNR
         snr_dict = compute_snr_over_timesteps(C, noise_psd, alphas_cumprod, timesteps)
-        results[noise_name] = snr_dict
-    return C, results
+        snr_results[noise_name] = snr_dict
+        
+    return C, snr_results, noise_psd_results
 
 # ---------------------------
 # 6. Plotting SNR curves (Gaussian vs Simplex vs Matern)
 # ---------------------------
 def plot_snr_results(results, timesteps):
     for t in timesteps:
-        plt.figure(figsize=(10,7))
-        plt.title(f"SNR comparison at timestep {t}")
-        plt.xlabel("Frequency radius")
-        plt.ylabel("SNR")
-        plt.grid(True, which="both")
+        plt.figure(figsize=(10, 7))
+        plt.title(f"SNR Comparison at Timestep {t}")
+        plt.xlabel("Frequency Radius (k)")
+        plt.ylabel("SNR (Signal / Noise)")
+        plt.grid(True, which="both", alpha=0.3)
 
         for noise_name, snr_dict in results.items():
-            freqs, snr_profile = radial_average_3d(snr_dict[t])
-            plt.loglog(freqs, snr_profile, label=noise_name)
-    
+            # Get mean and std for the 3D SNR volume
+            freqs, mu, sigma = radial_average_3d(snr_dict[t])
+            
+            # Log-Log Plot
+            line, = plt.loglog(freqs, mu, label=noise_name)
+            
+            # Add Shading (Std Dev)
+            # We clip the lower bound at small epsilon for log plot safety
+            lower_bound = np.maximum(mu - sigma, 1e-10) 
+            upper_bound = mu + sigma
+            
+            plt.fill_between(freqs, lower_bound, upper_bound, color=line.get_color(), alpha=0.2)
         
         plt.legend()
+        plt.tight_layout()
         plt.savefig(f"./output/plots/snr_timestep_{t}.png", dpi=300)
         plt.show()
 
 # ---------------------------
-# 7. Helper functions for diffusion process
+# 7. Raw PSD Comparison (Signal vs Noise Types)
+# ---------------------------
+def plot_psd_comparison(signal_psd, noise_psd_dict):
+    plt.figure(figsize=(10, 7))
+    plt.title("Power Spectral Density: Signal vs Noises")
+    plt.xlabel("Frequency Radius (k)")
+    plt.ylabel("Power Spectrum Magnitude")
+    plt.grid(True, which="both", alpha=0.3)
+    
+    # 1. Plot Signal (Dataset)
+    freqs, mu, sigma = radial_average_3d(signal_psd)
+    plt.loglog(freqs, mu, label="Dataset Signal (Teeth)", color='black', linewidth=2)
+    plt.fill_between(freqs, mu - sigma, mu + sigma, color='black', alpha=0.1)
+
+    # 2. Plot Each Noise
+    for name, psd in noise_psd_dict.items():
+        freqs, mu, sigma = radial_average_3d(psd)
+        
+        # Plot mean line
+        line, = plt.loglog(freqs, mu, label=f"Noise: {name}")
+        
+        # Plot shaded std region
+        plt.fill_between(freqs, mu - sigma, mu + sigma, color=line.get_color(), alpha=0.2)
+
+    plt.legend()
+    plt.savefig("./output/plots/psd_comparison.png", dpi=300)
+    plt.show()
+
+# ---------------------------
+# 8. Helper functions for diffusion process
 # ---------------------------
 def _extract(a: torch.Tensor, t: torch.Tensor, x_shape):
     """Extract coefficients at specified timesteps."""
@@ -205,7 +277,8 @@ def q_sample(x0: torch.Tensor, t: torch.Tensor, noise: Optional[torch.Tensor] = 
     return x_t, noise, sqrt_one_minus_alpha_bar
 
 if __name__ == "__main__":
-    print('Starting SNR analysis...')
+    print("Starting SNR analysis...", flush=True)
+
     timesteps = [1, 200, 400, 800, 999]
     device = "cuda"
     train_dataset = ToothNPYDataset(
@@ -231,12 +304,16 @@ if __name__ == "__main__":
     sqrt_one_minus_alphas_cumprod = torch.sqrt(1.0 - alphas_cumprod)
     sqrt_recip_alphas = torch.sqrt(1.0 / alphas)
 
-    C, results = analyze_snr_all_noises(
-        dataloader=train_loader,  
-        alphas_cumprod=alphas_cumprod,
-        timesteps=timesteps,
-        volume_shape=(64, 64, 32),
-        device=device
-    )
+    C, snr_results, noise_psds = analyze_snr_all_noises(
+            dataloader=train_loader,  
+            alphas_cumprod=alphas_cumprod,
+            timesteps=timesteps,
+            volume_shape=(64, 64, 32),
+            device=device
+        )
+    
+    # 1. Plot Raw PSDs (Signal vs Noises)
+    plot_psd_comparison(C, noise_psds)
 
-    plot_snr_results(results, timesteps)
+    # 2. Plot SNR curves with Shading
+    plot_snr_results(snr_results, timesteps)
