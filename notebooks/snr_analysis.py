@@ -209,7 +209,7 @@ def plot_snr_results(results, timesteps):
         
         plt.legend()
         plt.tight_layout()
-        plt.savefig(f"./output/plots/snr_timestep_{t}.png", dpi=300)
+        plt.savefig(f"./output/plots/snr/snr_timestep_{t}.png", dpi=300)
         plt.show()
 
 # ---------------------------
@@ -238,7 +238,7 @@ def plot_psd_comparison(signal_psd, noise_psd_dict):
         plt.fill_between(freqs, mu - sigma, mu + sigma, color=line.get_color(), alpha=0.2)
 
     plt.legend()
-    plt.savefig("./output/plots/psd_comparison.png", dpi=300)
+    plt.savefig("./output/plots/snr/psd_comparison.png", dpi=300)
     plt.show()
 
 # ---------------------------

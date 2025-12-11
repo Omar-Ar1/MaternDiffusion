@@ -71,11 +71,10 @@ class MVTecADDataset(Dataset):
 
         # Convert to 3D volume by duplicating along depth
         # Result: [C, D, H, W]
-        img_3d = img.unsqueeze(1).repeat(1, self.volume_depth, 1, 1)
 
         # Apply extra transforms if provided
         if self.transform:
-            img_3d = self.transform({"volume": img_3d})['volume']
+            img = self.transform({"volume": img})['volume']
 
         # Ground truth mask (only for test split)
         if self.gt_paths:
@@ -84,10 +83,9 @@ class MVTecADDataset(Dataset):
             resize = T.Resize(self.target_size, interpolation=T.InterpolationMode.NEAREST)
             gt = resize(gt)
             gt = T.ToTensor()(gt)  # [1, H, W]
-            gt_3d = gt.unsqueeze(1).repeat(1, self.volume_depth, 1, 1)
-            return img_3d, gt
+            return img, gt
         else:
-            return img_3d, torch.ones_like(img_3d)
+            return img, torch.ones_like(img)
 
 if __name__ == "__main__":
     augment_and_save(

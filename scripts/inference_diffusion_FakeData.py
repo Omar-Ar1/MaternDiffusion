@@ -10,7 +10,7 @@ from torch.utils.data import DataLoader
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from src.pathology.config import get_cfg
 from src.pathology.data import MVTecADDataset
-from src.pathology.models import GaussianDiffusion, UNet3D_Eps
+from src.pathology.models import GaussianDiffusion, UNet2D_Eps
 from src.pathology.utils import (
     evaluate_anomaly_detection,
     sanitize_json,
@@ -37,7 +37,7 @@ def load_model_from_checkpoint(checkpoint_path, device, config):
     # Reconstruct Model Architecture
     # We use the config passed in (which should match training config ideally)
     # or defaults if not fully specified.
-    unet = UNet3D_Eps(
+    unet = UNet2D_Eps(
         in_ch=1,
         base=getattr(config, 'base', 64),
         ch_mult=(1, 2, 4, 4),

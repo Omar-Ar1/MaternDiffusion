@@ -35,9 +35,9 @@ import time
 from typing import Tuple, Optional
 from scipy.special import erfinv
 from scipy.stats import rankdata
-#from fastsimplex import noise3
-from opensimplex import noise3
-import opensimplex
+import noise
+from fastsimplex import  noise3
+
 # ============================================================================
 # Core Noise Generation Functions (Optimized)
 # ============================================================================
@@ -79,7 +79,7 @@ def snoise3_fbm_3d_vectorized_bis(
     x_flat = x_coords.ravel()
     y_flat = y_coords.ravel()
     z_flat = z_coords.ravel()
-    
+
     # Create a vectorized version of noise.snoise3
     vectorized_snoise3 = np.vectorize(
         lambda x_val, y_val, z_val: noise.pnoise3(
@@ -133,7 +133,7 @@ def snoise3_fbm_3d_vectorized(
     z = torch.linspace(-1, 1, 32)
     X, Y, Z = torch.meshgrid(x, y, z, indexing="ij")
 
-    noise = noise.pnoise3(X, Y, Z, octaves=octaves, persistence=gain, lacunarity=lacunarity, seed=seed)
+    noise = noise3(X, Y, Z, octaves=octaves, persistence=gain, lacunarity=lacunarity, seed=seed)
 
     return noise
 
@@ -159,65 +159,54 @@ def gaussianize_fast(field: torch.Tensor, device: str = "cuda") -> torch.Tensor:
     return z.reshape(original_shape)
 
 
-from opensimplex import noise3
-import opensimplex
 
 def snoise3_raw(X, Y, Z, seed=0):
     """Raw simplex noise (1 octave)."""
-    opensimplex.seed(seed)
-    return noise3(X, Y, Z)
-
-
+    return noise3(X, Y, Z, octaves=1, persistence=1.0, lacunarity=1.0, seed=seed)
 
 def snoise3_fractal_3d(
     D, H, W,
-    feature_size=64.0,
+    feature_size=64.0, # RENAMED: Corresponds to 'frequency' in simplex.py (wavelength)
     octaves=6,
-    gamma=0.8,
+    gamma=0.8,         # Corresponds to 'persistence' in simplex.py
     seed=0,
     device="cuda"
 ):
     """
-    Corrected 3D fractal Simplex noise using 1D coordinate inputs.
+    Corrected 3D fractal Simplex noise matching AnoDDPM logic.
     """
-    # 1. Setup 1D Coordinate Arrays (NOT Meshgrids)
-    # Using specific names to avoid confusion:
-    # d_idx corresponds to Depth (D)
-    # h_idx corresponds to Height (H)
-    # w_idx corresponds to Width (W)
-    d_idx = np.arange(0, D, dtype=np.float32)
-    h_idx = np.arange(0, H, dtype=np.float32)
-    w_idx = np.arange(0, W, dtype=np.float32)
+    # 1. Use pixel coordinates (0 to H) instead of -1 to 1
+    # This matches simplex.py: "z, y, x = [np.arange(0, end) for end in shape]"
+    x_idx = torch.arange(D, device=device, dtype=torch.float32)
+    y_idx = torch.arange(H, device=device, dtype=torch.float32)
+    z_idx = torch.arange(W, device=device, dtype=torch.float32)
 
-    # Initialize output volume
-    # We use temporary storage on CPU because opensimplex runs on CPU
-    fbm = np.zeros((D, H, W), dtype=np.float32)
-    
+    X, Y, Z = torch.meshgrid(x_idx, y_idx, z_idx, indexing="ij")
+
+    fbm = torch.zeros_like(X)
+
+    # Current frequency (wavelength) starts at the base feature size
     current_feature_size = feature_size
     amplitude = 1.0
 
-    # 2. Loop over octaves
+    # Manual octave summation
     for i in range(octaves):
-        # Create a specific noise instance for this octave
-        noise_generator = opensimplex.OpenSimplex(seed=seed + i)
-        
-        # 3. Pass 1D arrays directly
-        # internal signature is noise3array(x, y, z)
-        # It returns shape (z.size, y.size, x.size)
-        # So we map: x=w_idx, y=h_idx, z=d_idx to get shape (D, H, W)
-        noise_layer = noise_generator.noise3array(
-            x=w_idx / current_feature_size, 
-            y=h_idx / current_feature_size, 
-            z=d_idx / current_feature_size
+        # Matches simplex.py logic:
+        # noise += amplitude * noise3array(x / frequency, ...)
+
+        fbm += amplitude * snoise3_raw(
+            X / current_feature_size,
+            Y / current_feature_size,
+            Z / current_feature_size,
+            seed + i
         )
 
-        fbm += amplitude * noise_layer
-
-        # Update fractal parameters
+        # Matches simplex.py: frequency /= 2 (so coordinates get larger, features get smaller)
+        # amplitude *= persistence
         current_feature_size /= 2.0
         amplitude *= gamma
 
-    return torch.from_numpy(fbm).float().to(device)
+    return fbm
 
 def generate_single_noise(
     D: int, H: int, W: int,
@@ -444,10 +433,8 @@ class AsyncSimplexNoise:
         
         # Pre-fill queue
         print(f"[AsyncSimplexNoise] Pre-filling queue...")
-        while self.queue.qsize() < queue_size:
-            print(f"[AsyncSimplexNoise] Queue filling: {self.queue.qsize()}/{queue_size}")
-            time.sleep(0.5)
-        print("[AsyncSimplexNoise] Queue filled!")
+        time.sleep(2)  # Give workers time to generate
+        print(f"[AsyncSimplexNoise] Queue filled: {self.queue.qsize()}/{queue_size}")
     
     def _get_next_seed(self) -> int:
         """Thread-safe seed counter."""
@@ -468,7 +455,6 @@ class AsyncSimplexNoise:
                 # Generate one batch
                 batch = []
                 for _ in range(self.batch_size):
-                    print(f"[Worker] Generating noise with seed={seed}")
                     seed = self._get_next_seed()
                     noise = generate_single_noise(
                         *self.shape,
@@ -654,7 +640,7 @@ def benchmark_noise_generators(
     
     # Strategy 2: Async
     print("2. AsyncSimplexNoise")
-    async_gen = AsyncSimplexNoise(shape=shape, batch_size=batch_size, queue_size=20, noise="simplex_raw", device=device)
+    async_gen = AsyncSimplexNoise(shape, batch_size=batch_size, queue_size=20, device=device)
     time.sleep(2)  # Let queue fill
     
     start = time.time()
@@ -690,11 +676,3 @@ def benchmark_noise_generators(
     print(f"  Async:    {otf_time/async_time:.1f}x faster")
     print(f"  Gaussian: {otf_time/gaussian_time:.1f}x faster")
     print(f"{'='*70}\n")
-
-    
-if __name__ == "__main__":
-    benchmark_noise_generators(
-        shape=(64, 64, 32),
-        batch_size=32,
-        num_samples=100
-    )

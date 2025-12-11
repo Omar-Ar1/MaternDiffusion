@@ -29,7 +29,7 @@ from monai.transforms import (
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from src.pathology.config import get_cfg
 from src.pathology.data import MVTecADDataset
-from src.pathology.models import GaussianDiffusion, UNet3D_Eps
+from src.pathology.models import GaussianDiffusion, UNet2D_Eps
 from src.pathology.engine import (
     DiffusionSystem,
     AnomalyEvaluationCallback,
@@ -69,12 +69,12 @@ def main():
     geo_transforms = Compose([
         RandAffineD(
             keys=["volume"], 
-            rotate_range=(0.15, 0.15, 0.15), 
-            scale_range=(0.1, 0.1, 0.1), 
+            rotate_range=(0.15, 0.15), 
+            scale_range=(0.1, 0.1), 
             mode=("trilinear"), 
             prob=0.5
         ),
-        RandFlipD(keys=["volume"], spatial_axis=[0, 1, 2], prob=0.3),
+        RandFlipD(keys=["volume"], spatial_axis=[0, 1], prob=0.3),
     ])
     
     intensity_transforms = Compose([
@@ -108,7 +108,7 @@ def main():
     # 4. Model Setup
     print("Fake Dataset Diffusion Model...")
     print("[Model] Initializing Diffusion Model...")
-    unet = UNet3D_Eps(
+    unet = UNet2D_Eps(
         in_ch=1,
         base=getattr(args, 'base', 64),
         ch_mult=(1, 2, 4, 4),
