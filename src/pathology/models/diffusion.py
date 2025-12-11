@@ -402,3 +402,160 @@ class ResBlock3D(nn.Module):
         h = self.norm2(self.conv2(h))
         h = self.act(h)
         return h + self.skip(x)
+    
+
+
+# =============================================================
+# 2D U-Net Denoising Network
+# =============================================================
+class UNet2D_Eps(nn.Module):
+    """2D U-Net for epsilon prediction with tooth ID conditioning."""
+    def __init__(self, in_ch=1, base=64, ch_mult=(1, 2, 4, 4), mid_attn=True, time_dim=256):
+        super().__init__()
+        self.time_dim = time_dim
+        
+        # Conditioning: time + optional tooth ID
+        self.time_mlp = nn.Sequential(
+            nn.Linear(time_dim, time_dim * 4),
+            nn.SiLU(),
+            nn.Linear(time_dim * 4, time_dim)
+        )
+        # Assuming FactorEmbConcat is dimension-agnostic or external
+        self.label_emb = FactorEmbConcat(d_out=time_dim)
+        
+        channels = [base * m for m in ch_mult]
+        
+        # Encoder
+        self.in_conv = nn.Conv2d(in_ch, channels[0], 3, padding=1)
+        self.down1 = nn.ModuleList([ResBlock2D(channels[0], channels[0], time_dim) for _ in range(2)])
+        self.down2 = nn.ModuleList([ResBlock2D(channels[0], channels[1], time_dim)] + 
+                                   [ResBlock2D(channels[1], channels[1], time_dim)])
+        
+        self.down3 = nn.ModuleList([ResBlock2D(channels[1], channels[2], time_dim)] +  
+                                   [ResBlock2D(channels[2], channels[2], time_dim)]) #, FlashAttnBlock2D...
+        
+        self.down4 = nn.ModuleList([ResBlock2D(channels[2], channels[3], time_dim)] +  
+                                   [ResBlock2D(channels[3], channels[3], time_dim)]) #, FlashAttnBlock2D...
+        self.pool = nn.AvgPool2d(2)
+        
+        # Bottleneck with attention
+        # Note: If mid_attn is True, you will need a 2D equivalent of FlashAttnBlock3D
+        self.mid = nn.ModuleList([
+            ResBlock2D(channels[3], channels[3], time_dim),
+            FlashAttnBlock2D(channels[3], num_heads=4) if mid_attn else nn.Identity(), 
+            ResBlock2D(channels[3], channels[3], time_dim)
+        ])
+        
+        # Decoder
+        self.up4 = nn.ModuleList([ResBlock2D(channels[3] + channels[3], channels[3], time_dim),
+                                  ResBlock2D(channels[3], channels[3], time_dim)])
+        self.up3 = nn.ModuleList([ResBlock2D(channels[3] + channels[2], channels[2], time_dim),
+                                  ResBlock2D(channels[2], channels[2], time_dim)])
+        self.up2 = nn.ModuleList([ResBlock2D(channels[2] + channels[1], channels[1], time_dim),
+                                  ResBlock2D(channels[1], channels[1], time_dim)])
+        self.up1 = nn.ModuleList([ResBlock2D(channels[1] + channels[0], channels[0], time_dim),
+                                  ResBlock2D(channels[0], channels[0], time_dim)])
+        
+        # Output
+        self.out = nn.Sequential(
+            nn.GroupNorm(min(8, channels[0]), channels[0]),
+            nn.SiLU(),
+            nn.Conv2d(channels[0], in_ch, 3, padding=1)
+        )
+
+    def get_conditioning(self, t: torch.Tensor, tooth_id: Optional[torch.Tensor]):
+        """Combine time and optional tooth ID embeddings."""
+        te = sinusoidal_time_embedding(t, self.time_dim)
+        te = self.time_mlp(te)
+        
+        if tooth_id is not None:
+            type_id, jaw_id, side_id, idx_id = fdi_to_factors(tooth_id)
+            le = self.label_emb(type_id, jaw_id, side_id, idx_id)
+            return te + le
+        return te
+
+    def forward(self, x, t: torch.Tensor, tooth_id: Optional[torch.Tensor] = None):
+        cond = self.get_conditioning(t, tooth_id)
+        # Encoder
+        h0 = self.in_conv(x)
+        h1 = h0
+        for block in self.down1:
+            h1 = block(h1, cond)  if isinstance(block, ResBlock2D) else block(h1)
+        
+        h2 = self.pool(h1)
+        for block in self.down2:
+            h2 = block(h2, cond)  if isinstance(block, ResBlock2D) else block(h2)
+        
+        h3 = self.pool(h2)
+        for block in self.down3:
+            h3 = block(h3, cond)  if isinstance(block, ResBlock2D) else block(h3)
+        
+        h4 = self.pool(h3)
+        for block in self.down4:
+            h4 = block(h4, cond)  if isinstance(block, ResBlock2D) else block(h4)
+        
+        # Bottleneck
+        h = self.pool(h4)
+        for block in self.mid:
+            h = block(h, cond)  if isinstance(block, ResBlock2D) else block(h)
+
+        
+        # Decoder with skip connections
+        # CHANGED: mode='trilinear' -> 'bilinear'
+        h = F.interpolate(h, size=h4.shape[2:], mode='bilinear', align_corners=False)
+        # CHANGED: dropout3d -> dropout2d
+        h = torch.cat([h, F.dropout2d(h4, p=0.0, training=self.training)], dim=1)
+        for block in self.up4:
+            h = block(h, cond)
+        
+        h = F.interpolate(h, size=h3.shape[2:], mode='bilinear', align_corners=False)
+        h = torch.cat([h, F.dropout2d(h3, p=0.0, training=self.training)], dim=1)
+        for block in self.up3:
+            h = block(h, cond)
+        
+        h = F.interpolate(h, size=h2.shape[2:], mode='bilinear', align_corners=False)
+        h = torch.cat([h, F.dropout2d(h2, p=0.0, training=self.training)], dim=1)
+        for block in self.up2:
+            h = block(h, cond)
+        
+        h = F.interpolate(h, size=h1.shape[2:], mode='bilinear', align_corners=False)
+        h = torch.cat([h, F.dropout2d(h1, p=0.0, training=self.training)], dim=1)
+        for block in self.up1:
+            h = block(h, cond)
+        return self.out(h)
+
+
+# =============================================================
+# Residual Convolutional block (2D)
+# =============================================================
+class ResBlock2D(nn.Module):
+    """Residual block with FiLM conditioning for 2D inputs."""
+    def __init__(self, c_in, c_out, cond_dim):
+        super().__init__()
+        # CHANGED: Conv3d -> Conv2d
+        self.conv1 = nn.Conv2d(c_in, c_out, 3, padding=1)
+        self.conv2 = nn.Conv2d(c_out, c_out, 3, padding=1)
+        self.norm1 = nn.GroupNorm(min(8, c_out), c_out)
+        self.norm2 = nn.GroupNorm(min(8, c_out), c_out)
+        self.act = nn.SiLU()
+        
+        # FiLM: scale and shift from conditioning
+        self.film = nn.Linear(cond_dim, c_out * 2)
+        # CHANGED: Conv3d -> Conv2d
+        self.skip = (nn.Conv2d(c_in, c_out, 1) if c_in != c_out else nn.Identity())
+
+    def forward(self, x, cond):
+        h = self.norm1(self.conv1(x))
+        
+        # Apply FiLM modulation
+        scale, shift = self.film(cond).chunk(2, dim=1)
+        # CHANGED: Reshape for 2D (B, C, H, W) -> [..., None, None]
+        # Previous 3D version was [..., None, None, None]
+        scale = scale[..., None, None]
+        shift = shift[..., None, None]
+        h = h * (1 + scale) + shift
+        
+        h = self.act(h)
+        h = self.norm2(self.conv2(h))
+        h = self.act(h)
+        return h + self.skip(x)

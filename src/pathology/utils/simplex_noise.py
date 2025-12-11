@@ -654,7 +654,7 @@ def benchmark_noise_generators(
     
     # Strategy 2: Async
     print("2. AsyncSimplexNoise")
-    async_gen = AsyncSimplexNoise(shape, batch_size=batch_size, queue_size=20, device=device)
+    async_gen = AsyncSimplexNoise(shape=shape, batch_size=batch_size, queue_size=20, noise="simplex_raw", device=device)
     time.sleep(2)  # Let queue fill
     
     start = time.time()
@@ -692,3 +692,9 @@ def benchmark_noise_generators(
     print(f"{'='*70}\n")
 
     
+if __name__ == "__main__":
+    benchmark_noise_generators(
+        shape=(64, 64, 32),
+        batch_size=32,
+        num_samples=100
+    )

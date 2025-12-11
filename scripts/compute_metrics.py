@@ -1,6 +1,7 @@
 import os, sys
 import json
 import torch
+import torch.nn as nn
 import numpy as np
 import matplotlib.pyplot as plt
 from tqdm import tqdm
@@ -34,43 +35,47 @@ from scipy import linalg
 
 # DINOv3 / vision imports
 import timm
-from timm.data import resolve_model_data_config, create_transform
+from timm.data import resolve_model_data_config, create_transform, resolve_data_config
 from PIL import Image
 
 
-class DINOv3VolumeEncoder(torch.nn.Module):
+
+class DINOv3VolumeEncoder(nn.Module):
     """
     Wraps a DINOv3 2D ViT and turns a (B, 1, D, H, W) volume batch into
-    a (B, F) feature batch by:
-      - sampling num_slices slices along depth
-      - encoding each slice with DINOv3
-      - averaging slice features per volume
+    a (B, F) feature batch by creating 2.5D Montages (Axial+Coronal+Sagittal).
+    
+    Strategies:
+      - If 'originals' are provided: Uses Residual-Guided sampling (focuses on errors).
+      - If 'originals' are None: Uses Random sampling (for reference distribution).
+      - Aggregation: Uses Max Pooling (MIL) to capture anomalies strongly.
     """
 
-    def __init__(self, model_name: str, device: torch.device, num_slices: int = 8):
+    def __init__(self, model_name: str, device: torch.device, num_montages: int = 8, slice_size: int = 224):
         super().__init__()
         self.device = device
-        self.num_slices = num_slices
+        self.num_montages = num_montages
+        self.slice_size = slice_size  # Size of each sub-slice in the montage
 
-        # DINOv3 backbone from timm (feature encoder)
-        # You can change model_name if you want a smaller/larger backbone.
-        # See: timm DINOv3 collection on HF.
+        # Load DINOv3 backbone
         self.backbone = timm.create_model(
             model_name,
             pretrained=True,
-            num_classes=0,  # return global pooled features
+            num_classes=0,  # Return global pooled features
         ).to(device)
         self.backbone.eval()
 
-        data_cfg = resolve_model_data_config(self.backbone)
-        # transform expects PIL image
+        # Resolve transform (we will apply this to the final montage)
+        data_cfg = resolve_data_config(self.backbone.pretrained_cfg, model=self.backbone)
         self.transform = create_transform(**data_cfg, is_training=False)
 
     @torch.no_grad()
-    def encode_volume_batch(self, volumes: torch.Tensor) -> torch.Tensor:
+    def encode_volume_batch(self, volumes: torch.Tensor, originals: torch.Tensor = None) -> torch.Tensor:
         """
-        volumes: (B, 1, D, H, W), assumed in [0, 1] or close
-        returns: (B, F) DINOv3 features
+        volumes:   (B, 1, D, H, W) -> The Reconstructed volumes (0-1 range)
+        originals: (B, 1, D, H, W) -> [Optional] The Input Pathological volumes (0-1 range)
+        
+        returns:   (B, F) Feature vectors
         """
         B, C, D, H, W = volumes.shape
         assert C == 1, f"Expected 1 channel, got {C}"
@@ -79,35 +84,123 @@ class DINOv3VolumeEncoder(torch.nn.Module):
 
         for b in range(B):
             vol = volumes[b, 0]  # (D, H, W)
+            orig = originals[b, 0] if originals is not None else None
 
-            if D >= self.num_slices:
-                idxs = torch.linspace(0, D - 1, steps=self.num_slices).long()
-            else:
-                idxs = torch.arange(D).long()
+            # --- Step 1: Determine 'Interest Points' (D, H, W) ---
+            points = self._get_interest_points(vol, orig, D, H, W)
 
-            slice_feats = []
+            # --- Step 2: Create and Encode Montages ---
+            montage_feats = []
+            
+            for (d_idx, h_idx, w_idx) in points:
+                # Create the 2.5D image from this center point
+                montage_img = self._create_montage(vol, d_idx, h_idx, w_idx)
+                
+                # Transform and Encode
+                inp = self.transform(montage_img).unsqueeze(0).to(self.device)
+                feat = self.backbone(inp) # (1, F)
+                montage_feats.append(feat.squeeze(0))
 
-            for idx in idxs:
-                slice_2d = vol[idx]  # (H, W)
+            montage_feats = torch.stack(montage_feats, dim=0) # (num_montages, F)
 
-                # convert to uint8 image for PIL
-                slice_np = slice_2d.cpu().numpy()
-                # assume volumes roughly in [0,1]
-                slice_np = np.clip(slice_np * 255.0, 0, 255).astype(np.uint8)
-
-                pil_img = Image.fromarray(slice_np, mode="L").convert("RGB")
-                inp = self.transform(pil_img).unsqueeze(0).to(self.device)  # (1,3,h,w)
-
-                feat = self.backbone(inp)  # (1, F)
-                slice_feats.append(feat.squeeze(0))
-
-            slice_feats = torch.stack(slice_feats, dim=0)  # (S, F)
-            vol_feat = slice_feats.mean(dim=0)  # (F,)
+            # --- Step 3: Aggregation (Max Pooling) ---
+            # We use Max Pooling here because if *any* montage shows a pathology/artifact,
+            # that feature should define the quality of the volume.
+            vol_feat = torch.max(montage_feats, dim=0)[0] 
+            
             feats_batch.append(vol_feat)
 
-        feats_batch = torch.stack(feats_batch, dim=0)  # (B, F)
-        return feats_batch
+        return torch.stack(feats_batch, dim=0)
 
+    def _get_interest_points(self, vol, orig, D, H, W):
+        """
+        Returns list of (d, h, w) tuples.
+        If orig is present, finds locations of max error.
+        If orig is None, returns random locations.
+        """
+        points = []
+
+        if orig is not None:
+            # --- Residual-Guided Strategy ---
+            # Calculate difference map
+            diff = torch.abs(vol - orig)
+            
+            # 1. Score depth slices by sum of errors
+            slice_scores = diff.sum(dim=(1, 2)) # (D,)
+            
+            # 2. Pick top-k depth indices
+            # If D is small, we might pick the same slice multiple times or all slices
+            k = min(self.num_montages, D)
+            _, top_d_idxs = torch.topk(slice_scores, k=k)
+            
+            for d_idx in top_d_idxs:
+                d = d_idx.item()
+                # 3. Find the (h, w) of the max error pixel within this slice
+                # Flatten the 2D slice to find argmax
+                slice_2d = diff[d]
+                max_idx = torch.argmax(slice_2d)
+                h = (max_idx // W).item()
+                w = (max_idx % W).item()
+                points.append((d, h, w))
+                
+            # If we requested more montages than we have depth slices (rare), fill with random
+            while len(points) < self.num_montages:
+                 points.append((
+                     np.random.randint(0, D), 
+                     np.random.randint(0, H), 
+                     np.random.randint(0, W)
+                 ))
+        else:
+            # --- Random Strategy (for Reference/Healthy distribution) ---
+            # We pick random points so the FID compares "Worst Case Reconstruction" 
+            # vs "Average Case Real Reality".
+            for _ in range(self.num_montages):
+                points.append((
+                    np.random.randint(0, D),
+                    np.random.randint(0, H),
+                    np.random.randint(0, W)
+                ))
+                
+        return points
+
+    def _create_montage(self, vol, d, h, w):
+        """
+        Extracts Axial, Coronal, and Sagittal slices centered at (d,h,w).
+        Resizes them to square (self.slice_size) and stitches side-by-side.
+        """
+        # Extract slices (keep as float tensors for now)
+        # Axial: (H, W)
+        axial = vol[d, :, :] 
+        
+        # Coronal: (D, W) -> Transpose to (W, D) or keep? 
+        # Usually medical volumes are (D, H, W). Coronal is usually (D, W).
+        # We need to ensure upright orientation. Often D is 'up-down' in tensor 
+        # but in viewing, D is depth. Let's just grab raw planes.
+        coronal = vol[:, h, :] 
+        
+        # Sagittal: (D, H)
+        sagittal = vol[:, :, w]
+
+        # Helper to process slice -> PIL
+        def process_slice(tensor_slice):
+            arr = tensor_slice.cpu().numpy()
+            # Clip and Scale
+            arr = np.clip(arr * 255.0, 0, 255).astype(np.uint8)
+            img = Image.fromarray(arr, mode='L').convert("RGB")
+            # Resize to fixed square square
+            return img.resize((self.slice_size, self.slice_size), resample=Image.BICUBIC)
+
+        img_a = process_slice(axial)
+        img_c = process_slice(coronal)
+        img_s = process_slice(sagittal)
+
+        # Create Montage Canvas: (Height, Width*3)
+        montage = Image.new("RGB", (self.slice_size * 3, self.slice_size))
+        montage.paste(img_a, (0, 0))
+        montage.paste(img_c, (self.slice_size, 0))
+        montage.paste(img_s, (self.slice_size * 2, 0))
+
+        return montage
 
 class FID3DCalculator:
     """

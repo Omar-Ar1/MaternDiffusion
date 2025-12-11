@@ -206,6 +206,71 @@ class FlashAttnBlock3D_bis(nn.Module):
             return out, entropy_map
         return out
     
+class FlashAttnBlock2D(nn.Module):
+    """
+    2D Self-Attention block using PyTorch SDPA (Flash Attention when available).
+    - Works on CUDA with fp16/bf16/fp32 (Flash is used when the kernel supports it).
+    - Falls back to mem-efficient or math kernels when Flash isn't available.
+    """
+    def __init__(self, channels: int, num_heads: int = 4):
+        super().__init__()
+        assert channels % num_heads == 0, "channels must be divisible by num_heads"
+        self.channels = channels
+        self.num_heads = num_heads
+        self.head_dim = channels // num_heads
+
+        self.norm = nn.GroupNorm(num_groups=min(8, channels), num_channels=channels, eps=1e-6, affine=True)
+        # 1x1 conv acts like a pointwise linear over channels
+        # CHANGED: Conv3d -> Conv2d
+        self.qkv = nn.Conv2d(channels, channels * 3, kernel_size=1, bias=True)
+        self.proj = nn.Conv2d(channels, channels, kernel_size=1, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        x: (B, C, H, W)
+        returns: (B, C, H, W)
+        """
+        # CHANGED: Unpacking 4D shape instead of 5D
+        b, c, h, w = x.shape
+        L = h * w  # sequence length
+
+        # Pre-norm
+        x_norm = self.norm(x)  # (B, C, H, W)
+
+        # Project to QKV
+        qkv = self.qkv(x_norm)  # (B, 3C, H, W)
+
+        # Reshape to (B, 3, heads, L, head_dim)
+        # We flatten H and W into L. Since they are the last two dimensions, 
+        # .view() handles this correctly.
+        qkv = qkv.view(b, 3, self.num_heads, self.head_dim, L).permute(0, 1, 2, 4, 3).contiguous()
+        # q, k, v: (B, heads, L, head_dim)
+        q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
+
+        # Use fused SDPA; Flash kernel is enabled when possible on CUDA
+        try:
+            with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+                attn_out = F.scaled_dot_product_attention(
+                    q, k, v,
+                    attn_mask=None,       # add one if you need masking
+                    dropout_p=0.0,        # set >0.0 only during training if desired
+                    is_causal=False
+                )  # (B, heads, L, head_dim)
+        except Exception as e:
+            # Fallback for systems without Flash Attention support
+            attn_out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False
+            )
+
+        # Merge heads back: (B, L, C)
+        attn_out = attn_out.transpose(1, 2).reshape(b, L, c)
+        
+        # Restore 2D shape: (B, C, H, W)
+        # CHANGED: Reshaping to (b, c, h, w) instead of (b, c, d, h, w)
+        attn_out = attn_out.transpose(1, 2).reshape(b, c, h, w)
+
+        # Final projection + residual
+        return x + self.proj(attn_out)
 # =============================================================
 # CBAM block
 # =============================================================
