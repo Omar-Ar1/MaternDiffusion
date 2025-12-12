@@ -69,9 +69,6 @@ class MVTecADDataset(Dataset):
         # To tensor
         img = T.ToTensor()(img)  # [C, H, W]
 
-        # Convert to 3D volume by duplicating along depth
-        # Result: [C, D, H, W]
-
         # Apply extra transforms if provided
         if self.transform:
             img = self.transform({"volume": img})['volume']
@@ -92,5 +89,5 @@ if __name__ == "__main__":
         input_dir="./data/leather_dataset/leather/train/good",
         output_dir="./data/leather_dataset/leather_augmented/train/good",
         crop_size=(64,64),
-        num_crops=100,
+        num_crops=15,
     )

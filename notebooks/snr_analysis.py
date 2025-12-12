@@ -150,12 +150,21 @@ def analyze_snr_all_noises(
     C = compute_dataset_psd(dataloader, device)
     
     # Setup Generators (As before...)
-    generate_matern_noise = MaternNoise3D(shape=volume_shape, length_scale=10.0, smoothness=1.5, device=device)
-    
+    generate_matern_noise_0 = MaternNoise3D(shape=volume_shape, length_scale=10.0, smoothness=1.5, device=device)
+    generate_matern_noise_1 = MaternNoise3D(shape=volume_shape, length_scale=5.0, smoothness=1.5, device=device)
+    generate_matern_noise_2 = MaternNoise3D(shape=volume_shape, length_scale=10.0, smoothness=3.0, device=device)
+    generate_matern_noise_3 = MaternNoise3D(shape=volume_shape, length_scale=10.0, smoothness=0.5, device=device)
+    generate_matern_noise_4 = MaternNoise3D(shape=volume_shape, length_scale=5.0, smoothness=3.0, device=device)
+    generate_matern_noise_5 = MaternNoise3D(shape=volume_shape, length_scale=5.0, smoothness=6.0, device=device)
     noise_generators = {
         "Gaussian": lambda shape, seed: torch.randn(shape, device=device),
         "Gaussianized Simplex": lambda shape, seed: generate_single_noise(*shape, simplex_variant="simplex_fbm_gauss", seed=seed),
-        "Matern": lambda shape, seed: generate_matern_noise.sample(seed=seed)
+        "Matern (d=10.0, nu=1.5)": lambda shape, seed: generate_matern_noise_0.sample(seed=seed),
+        "Matern (d=5.0, nu=1.5)": lambda shape, seed: generate_matern_noise_1.sample(seed=seed),
+        "Matern (d=10.0, nu=3.0)": lambda shape, seed: generate_matern_noise_2.sample(seed=seed),
+        "Matern (d=10.0, nu=0.5)": lambda shape, seed: generate_matern_noise_3.sample(seed=seed),
+        "Matern (d=5.0, nu=3.0)": lambda shape, seed: generate_matern_noise_4.sample(seed=seed),
+        "Matern (d=5.0, nu=6.0)": lambda shape, seed: generate_matern_noise_5.sample(seed=seed),
     }
 
     snr_results = {}

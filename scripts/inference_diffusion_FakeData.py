@@ -134,7 +134,7 @@ def main():
     # 2. Data
     print("[Data] Initializing Datasets...")
     healthy_test_dataset = MVTecADDataset(
-        root_dir="./data/leather_dataset/leather_augmented",
+        root_dir="./data/leather_dataset/leather",
         shape=args.shape,
         split="test"
     )
@@ -180,16 +180,16 @@ def main():
                 score_field=True
             )
 
-        error_maps = (x_hat - x).abs().mean(dim=1)  # [B,H,W]
+        error_maps = (x_hat - x).abs()  # [B,H,W]
 
         # Visualize
         for i in range(min(10, bsz)):
             fig, axs = plt.subplots(1, 3, figsize=(12, 4))
-            axs[0].imshow(x[i, 0, 0, :,:].cpu(), cmap='gray')
+            axs[0].imshow(x[i, 0].cpu(), cmap='gray')
             axs[0].set_title("Original")
-            axs[1].imshow(x_hat[i, 0, 0, :, :].cpu(), cmap='gray')
+            axs[1].imshow(x_hat[i, 0].cpu(), cmap='gray')
             axs[1].set_title("Reconstructed")
-            axs[2].imshow(error_maps[i, 0, :, :].cpu(), cmap='hot')
+            axs[2].imshow(error_maps[i, 0].cpu(), cmap='hot')
             axs[2].set_title("Error Map")
 
             plt.tight_layout()
@@ -211,27 +211,26 @@ def main():
                 score_field=True
             )
 
-        error_maps = (x_hat - x).abs().mean(dim=1)  # [B,H,W]
+        error_maps = (x_hat - x).abs()  # [B,H,W]
 
         # Threshold for Dice
         thresh = error_maps.mean().item() + 2 * error_maps.std().item()
         pred_mask = (error_maps > thresh).float()
 
-
-        dice_scores.append(compute_dice(pred_mask[:, 0, :, :].cpu(), gt_mask.squeeze(1).cpu()))
-        aurocs.append(compute_auroc(error_maps[:, 0, :, :].cpu(), gt_mask.squeeze(1).cpu()))
-        auprcs.append(compute_auprc(error_maps[:, 0, :, :].cpu(), gt_mask.squeeze(1).cpu()))
+        print('Mask Predicted: ', pred_mask.shape)
+        print('GT Mask: ', gt_mask.shape)
+        print('Data shape: ', x.shape)
+        dice_scores.append(compute_dice(pred_mask.cpu(), gt_mask.squeeze(1).cpu()))
+        aurocs.append(compute_auroc(error_maps.cpu(), gt_mask.squeeze(1).cpu()))
+        auprcs.append(compute_auprc(error_maps.cpu(), gt_mask.squeeze(1).cpu()))
         for i in range(min(10, bsz)):  # visualize a couple of samples
-            mid_d = x.shape[2] // 2   # axial mid-slice
-            mid_h = x.shape[3] // 2   # coronal mid-slice
-            mid_w = x.shape[4] // 2   # sagittal mid-slice
 
             fig, axs = plt.subplots(1, 4, figsize=(16, 12))
 
             # --- Axial plane (depth slice) ---
-            axs[0].imshow(x[i,0,0,:,:].cpu(), cmap='gray'); axs[0].set_title("Original Axial")
-            axs[1].imshow(x_hat[i,0, 0,:,:].cpu(), cmap='gray'); axs[1].set_title("Reconstructed Axial")
-            axs[2].imshow(pred_mask[i, 0,:,:].cpu(), cmap='hot'); axs[2].set_title("Predicted Mask Axial")
+            axs[0].imshow(x[i,0].cpu(), cmap='gray'); axs[0].set_title("Original Axial")
+            axs[1].imshow(x_hat[i,0].cpu(), cmap='gray'); axs[1].set_title("Reconstructed Axial")
+            axs[2].imshow(pred_mask[i, 0].cpu(), cmap='hot'); axs[2].set_title("Predicted Mask Axial")
             axs[3].imshow(gt_mask[i].squeeze(0).cpu(), cmap='gray'); axs[3].set_title("Ground Truth Axial")
             plt.tight_layout()
             plt.savefig(os.path.join(args.output_dir, f"inference_defect_sample_{i}.png"))

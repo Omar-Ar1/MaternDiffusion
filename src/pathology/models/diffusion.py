@@ -419,8 +419,6 @@ class UNet2D_Eps(nn.Module):
             nn.SiLU(),
             nn.Linear(time_dim * 4, time_dim)
         )
-        # Assuming FactorEmbConcat is dimension-agnostic or external
-        self.label_emb = FactorEmbConcat(d_out=time_dim)
         
         channels = [base * m for m in ch_mult]
         
@@ -462,19 +460,14 @@ class UNet2D_Eps(nn.Module):
             nn.Conv2d(channels[0], in_ch, 3, padding=1)
         )
 
-    def get_conditioning(self, t: torch.Tensor, tooth_id: Optional[torch.Tensor]):
+    def get_conditioning(self, t: torch.Tensor):
         """Combine time and optional tooth ID embeddings."""
         te = sinusoidal_time_embedding(t, self.time_dim)
         te = self.time_mlp(te)
-        
-        if tooth_id is not None:
-            type_id, jaw_id, side_id, idx_id = fdi_to_factors(tooth_id)
-            le = self.label_emb(type_id, jaw_id, side_id, idx_id)
-            return te + le
         return te
 
     def forward(self, x, t: torch.Tensor, tooth_id: Optional[torch.Tensor] = None):
-        cond = self.get_conditioning(t, tooth_id)
+        cond = self.get_conditioning(t)
         # Encoder
         h0 = self.in_conv(x)
         h1 = h0

@@ -155,7 +155,7 @@ def main():
     trainer = pl.Trainer(
         accelerator='gpu',
         devices=torch.cuda.device_count(),
-        strategy='ddp_find_unused_parameters_true' if args.ddp else 'auto', # DDP strategy
+        strategy='ddp' if args.ddp else 'auto', # DDP strategy ddp_find_unused_parameters_true
         precision=lightning_precision,
         max_epochs=args.epochs,
         accumulate_grad_batches=args.accum_steps,

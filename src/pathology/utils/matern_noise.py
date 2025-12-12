@@ -4,7 +4,8 @@
 import torch
 import math
 import torch.nn.functional as F
-
+import numpy as np
+from scipy.special import kv, gamma
 
 def matern_kernel_3d(size: tuple, length_scale: float, smoothness: float = 1.5, device: str = "cuda"):
     """
@@ -68,7 +69,81 @@ def matern_kernel_3d(size: tuple, length_scale: float, smoothness: float = 1.5, 
 
     return kernel
 
+
+
 class MaternNoise3D:
+    def __init__(
+        self,
+        shape: tuple,
+        length_scale: float,
+        smoothness: float,
+        device: str = "cuda",
+    ):
+        self.shape = shape
+        self.device = device
+        self.length_scale = length_scale
+        self.smoothness = smoothness
+
+        # Build kernel on CPU using Scipy, then move to GPU
+        self.kernel = self._build_kernel().to(device)
+        
+        # Reshape for conv3d: (out=1, in=1, D, H, W)
+        self.kernel = self.kernel.unsqueeze(0).unsqueeze(0)
+
+    def _build_kernel(self):
+        D, H, W = self.shape
+        
+        # 1. Use Numpy to create coordinates (centered)
+        d_coords = np.arange(-D // 2, D - D // 2)
+        h_coords = np.arange(-H // 2, H - H // 2)
+        w_coords = np.arange(-W // 2, W - W // 2)
+        
+        D_grid, H_grid, W_grid = np.meshgrid(d_coords, h_coords, w_coords, indexing='ij')
+        
+        # 2. Euclidean distance
+        r = np.sqrt(D_grid**2 + H_grid**2 + W_grid**2)
+        
+        # 3. Compute Matern Kernel using Scipy's kv (Bessel K_nu)
+        # Handle r=0 separately to avoid division by zero
+        r[r == 0] = 1e-8  # temporary small value to avoid nan
+        
+        # Matérn Formula terms
+        # term: (sqrt(2v) * r / l)
+        sqrt_2nu = np.sqrt(2 * self.smoothness)
+        scaled_r = sqrt_2nu * r / self.length_scale
+        
+        # K(r) = constant * (scaled_r)^v * K_v(scaled_r)
+        # Note: 2^(1-v) / Gamma(v) is the constant
+        con = (2 ** (1.0 - self.smoothness)) / gamma(self.smoothness)
+        
+        # Scipy kv is the critical fix here
+        mat_kernel = con * (scaled_r ** self.smoothness) * kv(self.smoothness, scaled_r)
+        
+        # Fix the center (limit as r->0 is 1.0)
+        center_idx = (D//2, H//2, W//2)
+        mat_kernel[center_idx] = 1.0
+        
+        # Normalize
+        mat_kernel /= mat_kernel.sum()
+        
+        return torch.from_numpy(mat_kernel).float()
+
+    @torch.no_grad()
+    def sample(self, seed: int = None):
+        if seed is not None:
+            torch.manual_seed(seed)
+            
+        D, H, W = self.shape
+        white = torch.randn(1, 1, D, H, W, device=self.device)
+        
+        # This is the heavy operation
+        noise = F.conv3d(white, self.kernel, padding="same").squeeze()
+        
+        noise = (noise - noise.mean()) / (noise.std() + 1e-8)
+        return noise
+    
+    
+class MaternNoise3D_Bis:
     """
     Efficient generator for 3D Matérn-correlated Gaussian noise.
 
@@ -145,3 +220,4 @@ class MaternNoise3D:
         noise = (noise - noise.mean()) / (noise.std() + 1e-8)
 
         return noise
+
