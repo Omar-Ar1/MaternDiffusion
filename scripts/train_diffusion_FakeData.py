@@ -53,8 +53,8 @@ def init_datasets(args, train_transforms):
 
     print(f"Train Size: {len(train_dataset)}")
 
-
     return train_dataset
+
 def main():
     # 1. Configuration
     args = get_cfg(mode="train")
@@ -103,8 +103,6 @@ def main():
         drop_last=True
     )
     
-
-
     # 4. Model Setup
     print("Fake Dataset Diffusion Model...")
     print("[Model] Initializing Diffusion Model...")

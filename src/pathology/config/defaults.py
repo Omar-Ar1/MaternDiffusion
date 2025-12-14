@@ -26,7 +26,7 @@ def get_base_parser():
     # Diffusion Specifics
     parser.add_argument("--diffusion_steps", type=int, default=1000)
     parser.add_argument("--beta_schedule", type=str, default="cosine")
-    parser.add_argument("--noise_type", type=str, choices=["gaussian", "simplex_raw", "simplex_raw_gauss", "simplex_fbm", "simplex_fbm_gauss"], default="gaussian")
+    parser.add_argument("--noise_type", type=str, choices=["matern", "gaussian", "simplex_raw", "simplex_raw_gauss", "simplex_fbm", "simplex_fbm_gauss"], default="gaussian")
     
     # Simplex Noise Parameters
     parser.add_argument("--cache_size", type=int, default=4000)
@@ -37,6 +37,10 @@ def get_base_parser():
     parser.add_argument("--seed_offset", type=int, default=0)
     parser.add_argument("--noise_batch_size", type=int, default=4, help="Batch size for AsyncSimplexNoise")
     parser.add_argument("--queue_size", type=int, default=64, help="Queue size for AsyncSimplexNoise")
+
+    # Matern Noise Parameters
+    parser.add_argument("--length_scale", type=float, default=5.0, help="Correlation Length of Matern Noise")
+    parser.add_argument("--smoothness", type=float, default=1.5, help="Smoothness Parameter of Matern Noise")
 
     # --- Distributed ---
     parser.add_argument("--ddp", action="store_true", help="Use DistributedDataParallel")
@@ -121,6 +125,7 @@ def get_cfg(args_list=None, mode="train"):
     
     # Post-processing: Group noise config
     args.noise_config = {
+        # Simplex Parameters
         'shape': args.shape, 
         'cache_size': args.cache_size,
         'octaves': args.octaves,
@@ -131,6 +136,11 @@ def get_cfg(args_list=None, mode="train"):
         'noise_batch_size': args.noise_batch_size,
         'queue_size': args.queue_size,
         'num_workers': args.num_workers,
+
+        # Matern Parameters
+        'smoothness': args.smoothness,
+        'length_scale': args.length_scale,
+
     }
     
     return args

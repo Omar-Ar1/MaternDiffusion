@@ -32,7 +32,7 @@ import torch
 import threading
 import queue
 import time
-from typing import Tuple, Optional
+from typing import Tuple, Optional, Sequence
 from scipy.special import erfinv
 from scipy.stats import rankdata
 import noise
@@ -381,7 +381,7 @@ class AsyncSimplexNoise:
     def __init__(
         self,
         noise: str,
-        shape: Tuple[int, int, int],
+        shape: Sequence[int],
         batch_size: int = 4,
         queue_size: int = 50,
         octaves: int = 6,
@@ -394,7 +394,7 @@ class AsyncSimplexNoise:
     ):
         """
         Args:
-            shape: (D, H, W) dimensions
+            shape: (D, H, W) or (H, W) dimensions
             batch_size: Batch size to pre-generate
             queue_size: Number of batches to keep in queue
             num_workers: Number of generation threads
@@ -456,8 +456,9 @@ class AsyncSimplexNoise:
                 batch = []
                 for _ in range(self.batch_size):
                     seed = self._get_next_seed()
+                    shape = (32, *self.shape) if len(self.shape) == 2 else self.shape
                     noise = generate_single_noise(
-                        *self.shape,
+                        *shape,
                         seed=seed,
                         octaves=self.octaves,
                         lacunarity=self.lacunarity,
@@ -465,7 +466,7 @@ class AsyncSimplexNoise:
                         base_freq=self.base_freq,
                         simplex_variant=self.noise,
                     )
-                    batch.append(noise)
+                    batch.append(noise[0, :, :]) if len(self.shape) == 2 else batch.append(noise)
                 
                 batch_tensor = torch.stack(batch)
                 
@@ -511,8 +512,9 @@ class AsyncSimplexNoise:
         batch = []
         for _ in range(batch_size):
             seed = self._get_next_seed()
+            shape = (32, *self.shape) if len(self.shape) == 2 else self.shape
             noise = generate_single_noise(
-                        *self.shape,
+                        *shape,
                         seed=seed,
                         octaves=self.octaves,
                         lacunarity=self.lacunarity,
@@ -520,7 +522,7 @@ class AsyncSimplexNoise:
                         base_freq=self.base_freq,
                         simplex_variant=self.noise,
                     )
-            batch.append(noise)
+            batch.append(noise[0, :, :]) if len(self.shape) == 2 else batch.append(noise)
         return torch.stack(batch).to(self.device)
     
     def get_queue_status(self) -> dict:

@@ -5,7 +5,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 from torch.utils.data import DataLoader
-
+import torch.nn.functional as F
 # Project imports
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 from src.pathology.config import get_cfg
@@ -136,7 +136,8 @@ def main():
     healthy_test_dataset = MVTecADDataset(
         root_dir="./data/leather_dataset/leather",
         shape=args.shape,
-        split="test"
+        split="test",
+        anomaly=False
     )
     pathology_test_dataset = MVTecADDataset(
         root_dir="./data/leather_dataset/leather",
@@ -170,20 +171,21 @@ def main():
     for x, _ in normal_loader:
         x = x.to(device)
         bsz = x.size(0)
+        print('Data shape: ', x.shape)
         t = torch.full((bsz,), t_star, device=device, dtype=torch.long)
 
         x_t, _ = model.q_sample(x, t)
         with autocast(device_type="cuda", enabled=True, dtype=torch.bfloat16):
-            x_hat, _ = model.ddim_sample(
+            x_hat = model.ddim_sample(
                 shape=x.shape, device=device, x_t=x_t,
                 start_t=t_star, ddim_steps=max(1, t_star),
-                score_field=True
+                score_field=False
             )
 
-        error_maps = (x_hat - x).abs()  # [B,H,W]
+        error_maps = F.mse_loss(x_hat, x, reduction="none") # [B,H,W]
 
         # Visualize
-        for i in range(min(10, bsz)):
+        for i in range(min(32, bsz)):
             fig, axs = plt.subplots(1, 3, figsize=(12, 4))
             axs[0].imshow(x[i, 0].cpu(), cmap='gray')
             axs[0].set_title("Original")
@@ -205,32 +207,28 @@ def main():
 
         x_t, _ = model.q_sample(x, t)
         with autocast(device_type="cuda", enabled=True, dtype=torch.bfloat16):
-            x_hat, _ = model.ddim_sample(
+            x_hat = model.ddim_sample(
                 shape=x.shape, device=device, x_t=x_t,
                 start_t=t_star, ddim_steps=max(1, t_star),
-                score_field=True
+                score_field=False
             )
 
-        error_maps = (x_hat - x).abs()  # [B,H,W]
+        error_maps = F.mse_loss(x_hat, x, reduction="none").squeeze(1)  # [B,H,W]
 
         # Threshold for Dice
-        thresh = error_maps.mean().item() + 2 * error_maps.std().item()
+        thresh = 0.05
         pred_mask = (error_maps > thresh).float()
 
-        print('Mask Predicted: ', pred_mask.shape)
-        print('GT Mask: ', gt_mask.shape)
-        print('Data shape: ', x.shape)
         dice_scores.append(compute_dice(pred_mask.cpu(), gt_mask.squeeze(1).cpu()))
         aurocs.append(compute_auroc(error_maps.cpu(), gt_mask.squeeze(1).cpu()))
         auprcs.append(compute_auprc(error_maps.cpu(), gt_mask.squeeze(1).cpu()))
-        for i in range(min(10, bsz)):  # visualize a couple of samples
-
+        for i in range(min(32, bsz)):  # visualize a couple of samples
             fig, axs = plt.subplots(1, 4, figsize=(16, 12))
 
             # --- Axial plane (depth slice) ---
             axs[0].imshow(x[i,0].cpu(), cmap='gray'); axs[0].set_title("Original Axial")
             axs[1].imshow(x_hat[i,0].cpu(), cmap='gray'); axs[1].set_title("Reconstructed Axial")
-            axs[2].imshow(pred_mask[i, 0].cpu(), cmap='hot'); axs[2].set_title("Predicted Mask Axial")
+            axs[2].imshow(pred_mask[i].cpu(), cmap='gray'); axs[2].set_title("Predicted Mask Axial")
             axs[3].imshow(gt_mask[i].squeeze(0).cpu(), cmap='gray'); axs[3].set_title("Ground Truth Axial")
             plt.tight_layout()
             plt.savefig(os.path.join(args.output_dir, f"inference_defect_sample_{i}.png"))
@@ -242,7 +240,8 @@ def main():
             "dice": float(np.nanmean(dice_scores)),
             "auroc": float(np.nanmean(aurocs)),
             "auprc": float(np.nanmean(auprcs))
-        }
+        },
+        "thresh": thresh
     }
 
     # 6. Save Results

@@ -8,7 +8,8 @@ import numpy as np
 import argparse
 
 from .common import *
-from ..utils import AsyncSimplexNoise
+from ..utils import AsyncSimplexNoise, MaternNoise
+
 
 # =============================================================
 # Gaussian Diffusion (DDPM)
@@ -72,7 +73,14 @@ class GaussianDiffusion(nn.Module):
         elif noise_type == 'gaussian':
             print("[GaussianDiffusion] Using standard Gaussian noise")
             self.noise_generator = None
-            
+        elif noise_type == 'matern':
+            print("[GaussianDiffusion] Using Gaussian noise with Matern Covarinace")
+            self.noise_generator = MaternNoise(
+                shape=tuple(noise_args.get('shape', (64, 64, 32))),
+                smoothness=noise_args.get('smoothness', 1.5),
+                length_scale=noise_args.get('length_scale', 5.0),
+                device=device,
+            )
         else:
             raise ValueError(f"Unknown noise_type: {noise_type}")
     
@@ -105,7 +113,10 @@ class GaussianDiffusion(nn.Module):
             return torch.randn_like(x0)
         else:
             # Simplex noise
-            B, C, D, H, W = x0.shape
+            if len(x0.shape) == 5:
+                B, C, D, H, W = x0.shape
+            else:
+                B, C, H, W = x0.shape
             
             # Get noise from generator (B, D, H, W)
             noise = self.noise_generator.sample(B)
