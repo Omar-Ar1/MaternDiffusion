@@ -226,6 +226,7 @@ def generate_single_noise(
 
     elif simplex_variant == "simplex_fbm":
         fbm = snoise3_fractal_3d(D,H,W,octaves=6,seed=seed)
+        fbm = (fbm - fbm.mean()) / (fbm.std() + 1e-8)
 
     elif simplex_variant == "simplex_fbm_gauss":
         fbm = gaussianize_fast(snoise3_fractal_3d(D,H,W,octaves=6,seed=seed))
@@ -456,7 +457,7 @@ class AsyncSimplexNoise:
                 batch = []
                 for _ in range(self.batch_size):
                     seed = self._get_next_seed()
-                    shape = (32, *self.shape) if len(self.shape) == 2 else self.shape
+                    shape = (2, *self.shape) if len(self.shape) == 2 else self.shape
                     noise = generate_single_noise(
                         *shape,
                         seed=seed,

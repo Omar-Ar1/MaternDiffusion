@@ -97,8 +97,7 @@ def main():
     # specifically for inference (like checkpoint path).
     # Ideally, save_dir/plots_dir should be set to an inference output folder.
     args = get_cfg(mode="inference")
-    
-    set_seed()
+
 
     checkpoint_path = args.checkpoint
 

@@ -11,9 +11,9 @@ from pathlib import Path
 print('Importing custom modules...')
 sys.path.append("/gpfs/workdir/arbiom/3D_Pathology_Detection")
 print('System Path added...')
-from src.pathology.utils.matern_noise import MaternNoise3D
-from src.pathology.utils.simplex_noise import generate_single_noise
-from src.pathology.data.dataset import ToothNPYDataset
+from src.pathology.utils.matern_noise import MaternNoise
+from src.pathology.utils.simplex_noise import AsyncSimplexNoise, generate_single_noise
+from src.pathology.data import ToothNPYDataset, MVTecADDataset
 print('Project Modules Imported')
 import torch.fft as fft
 
@@ -24,7 +24,9 @@ def compute_dataset_psd(dataloader, device="cuda"):
     psd_sum = None
     count = 0
 
-    for x0, mask, _ in dataloader:
+    for batch in dataloader:
+        x0 = batch[0]
+        mask = batch[1]
         x0 = x0.to(device).float()
         
         # 1. Compute FFT
@@ -58,7 +60,7 @@ def compute_noise_psd(noise_generator, shape, device="cuda", n_batches=10, seed=
         
         # 3. NORMALIZE spatial variance to 1.0 for fair comparison
         # (This ensures "color" is the only variable, not "loudness")
-        eps = (eps - eps.mean()) / (eps.std() + 1e-8)
+        #eps = (eps - eps.mean()) / (eps.std() + 1e-8)
 
         # 4. FFT and Shift
         y = fft.fftn(eps, dim=list(range(1, eps.ndim)))
@@ -81,16 +83,27 @@ def compute_noise_psd(noise_generator, shape, device="cuda", n_batches=10, seed=
 def radial_average_3d(psd):
     psd = psd.squeeze().cpu().numpy()       # [D,H,W]
     
-    D, H, W = psd.shape
-    center = np.array([D//2, H//2, W//2])
-    
-    # Generate grid of indices
-    z, y, x = np.indices((D, H, W))
-    
-    # Calculate radius from center
-    r = np.sqrt(((z - center[0])**2 + 
-                 (y - center[1])**2 + 
-                 (x - center[2])**2))
+    if len(psd.shape) == 3:
+        D, H, W = psd.shape
+        center = np.array([D//2, H//2, W//2])
+        
+        # Generate grid of indices
+        z, y, x = np.indices((D, H, W))
+        
+        # Calculate radius from center
+        r = np.sqrt(((z - center[0])**2 + 
+                    (y - center[1])**2 + 
+                    (x - center[2])**2))
+    else:
+        H, W = psd.shape
+        center = np.array([H//2, W//2])
+        
+        # Generate grid of indices
+        y, x = np.indices((H, W))
+        
+        # Calculate radius from center
+        r = np.sqrt(((y - center[0])**2 + 
+                    (x - center[1])**2))       
     
     r = r.astype(np.int32)
     
@@ -150,21 +163,26 @@ def analyze_snr_all_noises(
     C = compute_dataset_psd(dataloader, device)
     
     # Setup Generators (As before...)
-    generate_matern_noise_0 = MaternNoise3D(shape=volume_shape, length_scale=10.0, smoothness=1.5, device=device)
-    generate_matern_noise_1 = MaternNoise3D(shape=volume_shape, length_scale=5.0, smoothness=1.5, device=device)
-    generate_matern_noise_2 = MaternNoise3D(shape=volume_shape, length_scale=10.0, smoothness=3.0, device=device)
-    generate_matern_noise_3 = MaternNoise3D(shape=volume_shape, length_scale=10.0, smoothness=0.5, device=device)
-    generate_matern_noise_4 = MaternNoise3D(shape=volume_shape, length_scale=5.0, smoothness=3.0, device=device)
-    generate_matern_noise_5 = MaternNoise3D(shape=volume_shape, length_scale=5.0, smoothness=6.0, device=device)
+    simplex = AsyncSimplexNoise(shape=volume_shape, batch_size=1, noise="simplex_fbm_gauss", device=device)
+    generate_matern_noise_0 = MaternNoise(shape=volume_shape, length_scale=1.0, smoothness=0.05, device=device)
+    generate_matern_noise_1 = MaternNoise(shape=volume_shape, length_scale=10.0, smoothness=0.1, device=device)
+    generate_matern_noise_2 = MaternNoise(shape=volume_shape, length_scale=20.0, smoothness=1.5, device=device)
+    #generate_matern_noise_3 = MaternNoise(shape=volume_shape, length_scale=25.0, smoothness=1.5, device=device)
+    #generate_matern_noise_4 = MaternNoise(shape=volume_shape, length_scale=5.0, smoothness=1.5, device=device)
+    #generate_matern_noise_5 = MaternNoise(shape=volume_shape, length_scale=25.0, smoothness=1.5, device=device)
+    #generate_matern_noise_6 = MaternNoise(shape=volume_shape, length_scale=10.0, smoothness=5.0, device=device)
+
     noise_generators = {
         "Gaussian": lambda shape, seed: torch.randn(shape, device=device),
-        "Gaussianized Simplex": lambda shape, seed: generate_single_noise(*shape, simplex_variant="simplex_fbm_gauss", seed=seed),
-        "Matern (d=10.0, nu=1.5)": lambda shape, seed: generate_matern_noise_0.sample(seed=seed),
-        "Matern (d=5.0, nu=1.5)": lambda shape, seed: generate_matern_noise_1.sample(seed=seed),
-        "Matern (d=10.0, nu=3.0)": lambda shape, seed: generate_matern_noise_2.sample(seed=seed),
-        "Matern (d=10.0, nu=0.5)": lambda shape, seed: generate_matern_noise_3.sample(seed=seed),
-        "Matern (d=5.0, nu=3.0)": lambda shape, seed: generate_matern_noise_4.sample(seed=seed),
-        "Matern (d=5.0, nu=6.0)": lambda shape, seed: generate_matern_noise_5.sample(seed=seed),
+        "Gaussianized Simplex": lambda shape, seed: simplex.sample(batch_size=1),
+        #"Simplex FBM": lambda shape, seed: generate_single_noise(*shape, simplex_variant="simplex_fbm", seed=seed),
+        "Matern (d=1.0, nu=0.05)": lambda shape, seed: generate_matern_noise_0.sample(seed=seed),
+        "Matern (d=10.0, nu=0.1)": lambda shape, seed: generate_matern_noise_1.sample(seed=seed),
+        "Matern (d=20.0, nu=1.5)": lambda shape, seed: generate_matern_noise_2.sample(seed=seed),
+        #"Matern (d=25.0, nu=1.5)": lambda shape, seed: generate_matern_noise_3.sample(seed=seed),
+        #"Matern (d=5.0, nu=1.5)": lambda shape, seed: generate_matern_noise_4.sample(seed=seed),
+        #"Matern (d=5.0, nu=6.0)": lambda shape, seed: generate_matern_noise_5.sample(seed=seed),
+        #"Matern (d=10.0, nu=5.0)": lambda shape, seed: generate_matern_noise_6.sample(seed=seed),
     }
 
     snr_results = {}
@@ -218,7 +236,7 @@ def plot_snr_results(results, timesteps):
         
         plt.legend()
         plt.tight_layout()
-        plt.savefig(f"./output/plots/snr/snr_timestep_{t}.png", dpi=300)
+        plt.savefig(f"./output/plots/Leather_Dataset/spectral_properties/snr/snr_timestep_{t}.png", dpi=300)
         plt.show()
 
 # ---------------------------
@@ -247,7 +265,7 @@ def plot_psd_comparison(signal_psd, noise_psd_dict):
         plt.fill_between(freqs, mu - sigma, mu + sigma, color=line.get_color(), alpha=0.2)
 
     plt.legend()
-    plt.savefig("./output/plots/snr/psd_comparison.png", dpi=300)
+    plt.savefig("./output/plots/Leather_Dataset/spectral_properties/snr/psd_comparison.png", dpi=300)
     plt.show()
 
 # ---------------------------
@@ -298,12 +316,13 @@ if __name__ == "__main__":
         test_ratio=0.15,
         healthy=True 
     )
+    train_dataset = MVTecADDataset(root_dir="./data/leather_dataset/leather", shape=(256, 256), split="train")
     batch_size = 32
     train_loader = torch.utils.data.DataLoader(
         train_dataset, batch_size=batch_size, shuffle=True, num_workers=4
     )
 
-    betas = _cosine_beta_schedule(1000)   #torch.linspace(1e-4, 0.02, 1000)
+    betas = _cosine_beta_schedule(1000)   #torch.linspace(1e-4, 0.02, 1000) 
 
     alphas = 1.0 - betas
     alphas_cumprod = torch.cumprod(alphas, dim=0)
@@ -317,7 +336,7 @@ if __name__ == "__main__":
             dataloader=train_loader,  
             alphas_cumprod=alphas_cumprod,
             timesteps=timesteps,
-            volume_shape=(64, 64, 32),
+            volume_shape=(256, 256),
             device=device
         )
     

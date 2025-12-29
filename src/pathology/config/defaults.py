@@ -14,6 +14,7 @@ def get_base_parser():
     parser.add_argument("--splits_dir", type=str, default="./data/splits")
     parser.add_argument("--meta_data", type=str, default="./data/teeth_cbct.json")
     parser.add_argument("--structure_path", type=str, default="./data/folder_structure.json")
+    parser.add_argument("--seed", type=int, default=42)
     
     parser.add_argument("--shape", type=int, nargs="+", default=(64, 64, 32),
                         help="Shape of the noise tensor: (H, W) for 2D or (D, H, W) for 3D")

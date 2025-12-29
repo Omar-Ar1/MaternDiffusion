@@ -49,7 +49,7 @@ def init_ddp():
 def init_datasets(args, train_transforms):
     print("[Data] Initializing Fake Datasets...")
 
-    train_dataset = MVTecADDataset(root_dir="./data/leather_dataset/leather_augmented", shape=args.shape, split="train", transform=train_transforms)
+    train_dataset = MVTecADDataset(root_dir="./data/leather_dataset/leather", shape=args.shape, split="train", transform=train_transforms)
 
     print(f"Train Size: {len(train_dataset)}")
 

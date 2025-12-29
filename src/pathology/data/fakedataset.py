@@ -153,10 +153,9 @@ class MVTecADDataset(Dataset):
 
         else:
             # No mask available → apply random crop
-            if self.split == "test":
-                crop = T.RandomCrop(self.target_size)
-                img = crop(img)  # still PIL
 
+            crop = T.RandomCrop(self.target_size)
+            img = crop(img)  # still PIL
 
             # Convert to tensor
             img = T.ToTensor()(img)
@@ -175,6 +174,6 @@ if __name__ == "__main__":
     augment_and_save(
         input_dir="./data/leather_dataset/leather/train/good",
         output_dir="./data/leather_dataset/leather_augmented/train/good",
-        crop_size=(64,64),
-        num_crops=15,
+        crop_size=(256,256),
+        num_crops=16,
     )

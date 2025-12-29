@@ -474,19 +474,29 @@ def find_optimal_t_star(model, healthy_loader, pathology_loader, device, config,
 def _collect_scores(model, loader, device, config, t_star=None, limit=None, anomaly_vmax=0.0):
     scores = []
     count = 0
+
     for batch in loader:
-        if limit and count >= limit: break
+        if limit and count >= limit:
+            break
+
         x, mask, tid, _ = parse_batch(batch, device)
-        
+
         batch_scores, anomaly_vmax = compute_anomaly_score(
-            model, x, t_star=t_star, tooth_id=tid, 
+            model, x, t_star=t_star, tooth_id=tid,
             mask=mask if getattr(config, 'use_mask_for_scoring', True) else None,
             metric=getattr(config, 'anomaly_metric', 'combined'),
             vmax=anomaly_vmax
         )
-        scores.extend(batch_scores.cpu().tolist())
+
+        batch_scores = batch_scores.cpu().tolist()
+
+        # --- Filtering logic ---
+        scores.extend(batch_scores)
+
         count += len(x)
+
     return scores, anomaly_vmax
+
 
 @torch.no_grad()
 def evaluate_anomaly_detection(model, healthy_val_loader, healthy_loader, pathology_loader, device, config, 
@@ -564,7 +574,7 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                 pred = "pathology" if score >= threshold else "healthy"
                 if pred != label:
                     continue
-                
+                if info[i] != "Periapical lesion (LIPOE)": continue
                 count += 1
                 if count >= 20:
                     break

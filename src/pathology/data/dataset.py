@@ -246,7 +246,7 @@ class ToothNPYDataset(Dataset):
                 if not diseases_list: continue
 
                 base_name = f"{vol_id}_N{n}"
-                if base_name in (self.filtered_healthy + self.healthy_treated): continue
+                if base_name in (self.filtered_healthy): continue
                 
                 if f"{base_name}.npy" in self.all_files:
                     try:
@@ -284,42 +284,62 @@ class ToothNPYDataset(Dataset):
         return len(self.tooth_files)
 
     def __getitem__(self, idx):
-        volume_path = self.tooth_files[idx]
-        mask_path = self.mask_files[idx]
-        
-        v = np.load(volume_path).astype(np.float32)
-        tooth_id = int(volume_path.stem[-2:])
-        
-        try:
-            mask_raw = np.load(mask_path)
-            mask = (mask_raw == tooth_id).astype(np.float32)
-            struct = generate_binary_structure(3, 1)
-            mask = binary_dilation(mask, structure=struct, iterations=5).astype(np.float32)
-        except Exception:
-            mask = np.ones_like(v)
+            volume_path = self.tooth_files[idx]
+            mask_path = self.mask_files[idx]
+            
+            # Load volume
+            # We load as is first to check the range, then cast to float
+            v_raw = np.load(volume_path)
+            v = v_raw.astype(np.float32)
+            
+            # --- DYNAMIC BIT DEPTH LOGIC ---
+            # Determine the normalization constant based on the data range.
+            # If the volume has values > 4095, it is certainly > 12-bit (likely 16-bit).
+            # We default to 4095 unless the data proves otherwise.
+            if v.max() > 4095:
+                norm_max = 65535.0
+            else:
+                norm_max = 4095.0
+            # -------------------------------
 
-        if (tooth_id // 10) in [1, 2]:
-            v = np.flip(v, axis=0).copy()
-            mask = np.flip(mask, axis=0).copy()
+            tooth_id = int(volume_path.stem[-2:])
+            
+            try:
+                mask_raw = np.load(mask_path)
+                if (mask_raw == tooth_id).any():
+                    mask = (mask_raw == tooth_id)
+                mask = mask_raw.astype(np.float32)
+                struct = generate_binary_structure(3, 1)
+                mask = binary_dilation(mask, structure=struct, iterations=5).astype(np.float32)
+            except Exception:
+                mask = np.ones_like(v)
 
-        v_t = torch.from_numpy(v).unsqueeze(0).unsqueeze(0)
-        m_t = torch.from_numpy(mask).unsqueeze(0).unsqueeze(0)
+            if (tooth_id // 10) in [1, 2]:
+                v = np.flip(v, axis=0).copy()
+                mask = np.flip(mask, axis=0).copy()
+                
+            v_t = torch.from_numpy(v).unsqueeze(0).unsqueeze(0)
+            m_t = torch.from_numpy(mask).unsqueeze(0).unsqueeze(0)
 
-        
-        v_t = F.interpolate(v_t, size=self.shape, mode="trilinear", align_corners=False)
-        m_t = F.interpolate(m_t, size=self.shape, mode="nearest")
+            v_t = F.interpolate(v_t, size=self.shape, mode="trilinear", align_corners=False)
+            m_t = F.interpolate(m_t, size=self.shape, mode="nearest")
 
-        v_t = torch.clamp(v_t, 0.0, 4095.0)
-        v_t = (v_t / 4095.0) * 2.0 - 1.0
-        
-        sample = {'volume': v_t.squeeze(0), 'mask': m_t.squeeze(0)} # Transform mask placeholder
-        if self.transform:
-            sample = self.transform(sample)
-        
-        if self.healthy:
-            return sample['volume'], sample['mask'], tooth_id
-        else:
-            return sample['volume'], sample['mask'], tooth_id, _format_ids(self.diseases_type[idx])
+            # --- MODIFIED NORMALIZATION ---
+            # Clamp to the dynamic max value we detected earlier
+            v_t = torch.clamp(v_t, 0.0, norm_max)
+            
+            # Normalize to [-1, 1] using the dynamic constant
+            v_t = (v_t / norm_max) * 2.0 - 1.0
+            # ------------------------------
+            
+            sample = {'volume': v_t.squeeze(0), 'mask': m_t.squeeze(0)}
+            if self.transform:
+                sample = self.transform(sample)
+            
+            if self.healthy:
+                return sample['volume'], sample['mask'], tooth_id
+            else:
+                return sample['volume'], sample['mask'], tooth_id, _format_ids(self.diseases_type[idx])
 
 # ============================================================================
 # Helper Functions

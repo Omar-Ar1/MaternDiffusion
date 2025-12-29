@@ -86,11 +86,11 @@ def main():
     # 1. Configuration
     args = get_cfg(mode="train")
     
-    pl.seed_everything(42, workers=True)
+    pl.seed_everything(args.seed, workers=True)
     ensure_dir(args.save_dir)
     ensure_dir(args.plots_dir)
     ensure_dir(args.checkpoints_dir)
-    set_seed()
+    #set_seed(seed=args.seed)
 
     # 2. Data Transforms (Same as original code)
     geo_transforms = Compose([
@@ -203,7 +203,7 @@ def main():
     checkpoint_callback = ModelCheckpoint(
         dirpath=args.checkpoints_dir,
         filename='ddpm-{epoch:02d}-{val_loss:.4f}',
-        monitor='val/loss',
+        monitor='val/loss_ema',
         save_top_k=3,
         mode='min',
         save_last=True # Creates 'last.ckpt' for resuming

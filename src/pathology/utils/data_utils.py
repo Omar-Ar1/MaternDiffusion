@@ -16,5 +16,5 @@ def parse_batch(batch, device, masked_loss=False):
     info = None
     if len(batch) == 4:
         info = batch[3] # Usually list of strings, keep on CPU
-        
+    
     return volume, mask, tooth_id, info
