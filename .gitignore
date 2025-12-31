@@ -65,6 +65,7 @@ runs/
 inference_results/
 logs/
 *.log
+*.png
 
 # Exception: Keep important config JSONs if they aren't auto-generated
 !data/splits
