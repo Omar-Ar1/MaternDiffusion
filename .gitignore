@@ -39,6 +39,8 @@ myenv/
 # Ignore raw data folders
 teeth_volume/
 teeth_masks/
+mri_dataset/
+leather_dataset/
 
 # Ignore specific large file types anywhere in the repo
 *.npy
