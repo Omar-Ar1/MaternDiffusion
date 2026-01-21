@@ -169,6 +169,10 @@ def main():
         print('Processing new pathological sample')
         x, gt_mask = x.squeeze(0).to(device), gt_mask.squeeze(0).to(device)
         bsz = x.size(0)
+
+        args.noise_config['noise_batch_size'] = bsz
+        model.reset_noise(args)
+
         t = torch.full((bsz,), t_star, device=device, dtype=torch.long)
 
         x_t, _ = model.q_sample(x, t)
@@ -183,7 +187,7 @@ def main():
 
         # Threshold for Dice
         thresh = 0.5
-        pred_mask = error_maps # (error_maps > thresh).float()
+        pred_mask = (error_maps > thresh).float()
         if j == 0:
             print("Error Maps: ", error_maps.min(), error_maps.max(), error_maps.mean())
             print('Ground Truth Mask Stats: ', gt_mask.min(), gt_mask.max(), gt_mask.mean())
@@ -193,17 +197,18 @@ def main():
         auprcs.append(compute_auprc(error_maps.cpu(), gt_mask.squeeze(1).cpu()))
         print(f"Sample Dice: {dice_scores[-1]:.4f}, AUROC: {aurocs[-1]:.4f}, AUPRC: {auprcs[-1]:.4f}")
         print('Ended Processing new pathological sample')
-    
-        for i in range(bsz):  # visualize a couple of samples
-            fig, axs = plt.subplots(1, 4, figsize=(16, 12))
 
-            # --- Axial plane (depth slice) ---
-            axs[0].imshow(x[i,0].cpu(), cmap='gray'); axs[0].set_title("Original Axial")
-            axs[1].imshow(x_hat[i,0].cpu(), cmap='gray'); axs[1].set_title("Reconstructed Axial")
-            axs[2].imshow(pred_mask[i].cpu(), cmap='gray'); axs[2].set_title("Predicted Mask Axial")
-            axs[3].imshow(gt_mask[i].squeeze(0).cpu(), cmap='gray'); axs[3].set_title("Ground Truth Axial")
-            plt.tight_layout()
-            plt.savefig(os.path.join(args.output_dir, f"inference_defect_sample_{j + i}.png"))
+        if j <= 3*bsz:
+            for i in range(bsz):  # visualize a couple of samples
+                fig, axs = plt.subplots(1, 4, figsize=(16, 12))
+
+                # --- Axial plane (depth slice) ---
+                axs[0].imshow(x[i,0].cpu(), cmap='gray'); axs[0].set_title("Original Axial")
+                axs[1].imshow(x_hat[i,0].cpu(), cmap='gray'); axs[1].set_title("Reconstructed Axial")
+                axs[2].imshow(pred_mask[i].cpu(), cmap='gray'); axs[2].set_title("Predicted Mask Axial")
+                axs[3].imshow(gt_mask[i].squeeze(0).cpu(), cmap='gray'); axs[3].set_title("Ground Truth Axial")
+                plt.tight_layout()
+                plt.savefig(os.path.join(args.output_dir, f"inference_defect_sample_{j + i}.png"))
         j += bsz
 
     print('Ended Processing Pathological Samples Visualization')

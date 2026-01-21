@@ -3,161 +3,204 @@ import zipfile
 import tempfile
 import numpy as np
 import nibabel as nib
-import dicom2nifti
 import glob
+import dicom2nifti
+import SimpleITK as sitk
 
 # --- CONFIGURATION ---
 SOURCE_ROOT = "./data/mri_dataset/Tumour_Dataset"
 OUTPUT_ROOT = "./data/mri_dataset/Tumour_Processed"
-
-# Order of preference. If "DES" fails, it tries "tissue_classes", etc.
-CANDIDATE_KEYWORDS = ["DES", "tissue_classes", "segmentation", "mask"] 
+TARGET_MASK_PATTERN = "cleaned_c3" # <--- UPDATED TARGET
 # ---------------------
 
-def find_valid_image_file(root_dir):
+def create_body_mask(data):
     """
-    Finds a valid NIfTI or DICOM file, ignoring PDFs/TXTs.
-    Returns: (path_to_file, is_nifti_bool)
+    Creates a binary mask of the brain/head region to ignore the large black background.
     """
-    valid_extensions = ('.nii', '.nii.gz', '.dcm', '.ima')
-    
-    for dirpath, _, filenames in os.walk(root_dir):
-        if "__MACOSX" in dirpath: continue
-        
-        # 1. Look for NIfTI first (Best case)
-        for f in filenames:
-            if f.endswith(('.nii', '.nii.gz')):
-                return os.path.join(dirpath, f), True
-                
-        # 2. Look for DICOM single file (Fallback)
-        for f in filenames:
-            if f.lower().endswith(valid_extensions) and not f.startswith('.'):
-                return os.path.join(dirpath, f), False
-                
-    return None, None
+    # Threshold at 5% of the max intensity (ignoring pure zeros)
+    if np.max(data) == 0: return np.zeros_like(data, dtype=np.uint8)
+    threshold = np.percentile(data[data > 0], 95) * 0.1
+    return (data > threshold).astype(np.uint8)
 
-def process_patient_mask(patient_id, patient_dir, output_dir):
+def apply_bias_correction(image_data, body_mask):
+    """
+    Applies N4 Bias Field Correction ONLY inside the body mask.
+    """
+    print("    -> Running N4 Bias Field Correction...")
+    
+    raw_img = sitk.GetImageFromArray(image_data)
+    raw_img = sitk.Cast(raw_img, sitk.sitkFloat32)
+    
+    mask_img = sitk.GetImageFromArray(body_mask)
+    mask_img = sitk.Cast(mask_img, sitk.sitkUInt8)
+    
+    corrector = sitk.N4BiasFieldCorrectionImageFilter()
+    corrector.SetMaximumNumberOfIterations([50, 50, 50])
+    
+    try:
+        corrected_img = corrector.Execute(raw_img, mask_img)
+        return sitk.GetArrayFromImage(corrected_img)
+    except RuntimeError:
+        return image_data
+
+def robust_normalize(data, body_mask):
+    """
+    Normalizes data using stats from the BRAIN ONLY (ignoring background).
+    """
+    # 1. Zero out background
+    data = data * body_mask
+    
+    pixels = data[body_mask > 0]
+    if len(pixels) == 0: return data
+
+    # 2. Robust Scaling (Median/IQR) to handle dark grey matter
+    median = np.median(pixels)
+    iqr = np.percentile(pixels, 75) - np.percentile(pixels, 25)
+    
+    limit_min = max(0, median - 1.5 * iqr)
+    limit_max = median + 2.0 * iqr
+    
+    if limit_max <= limit_min:
+        limit_min = pixels.min()
+        limit_max = pixels.max()
+
+    data = np.clip(data, limit_min, limit_max)
+    data = (data - limit_min) / (limit_max - limit_min + 1e-8)
+    
+    return data * body_mask
+
+def process_patient(patient_id, patient_dir, output_dir_img, output_dir_mask):
     print(f"Processing {patient_id}...")
-    
-    found_success = False
-    
-    # Try each keyword in order (DES -> tissue_classes -> ...)
-    for keyword in CANDIDATE_KEYWORDS:
-        search_path = os.path.join(patient_dir, f"*{keyword}*.zip")
-        candidates = glob.glob(search_path)
-        
-        if not candidates:
-            continue # Try next keyword
-            
-        target_zip = candidates[0]
-        print(f"  -> Trying zip: {os.path.basename(target_zip)}")
-        
-        with tempfile.TemporaryDirectory() as temp_dir:
-            try:
-                with zipfile.ZipFile(target_zip, 'r') as zip_ref:
-                    zip_ref.extractall(temp_dir)
-                
-                # A. Check for pre-converted NIfTI or Single DICOM
-                file_path, is_nifti = find_valid_image_file(temp_dir)
-                
-                # B. If no single file, try Directory Conversion (standard DICOM series)
-                if not file_path:
-                    # Find folder with most files (assuming it's a DICOM series)
-                    best_dir = temp_dir
-                    max_files = 0
-                    for dp, _, fn in os.walk(temp_dir):
-                        if "__MACOSX" in dp: continue
-                        count = len([x for x in fn if not x.startswith('.')])
-                        if count > max_files:
-                            max_files = count
-                            best_dir = dp
-                    
-                    if max_files > 1:
-                        nifti_out = os.path.join(temp_dir, "nifti_out")
-                        os.makedirs(nifti_out, exist_ok=True)
-                        try:
-                            dicom2nifti.convert_directory(best_dir, nifti_out, compression=True, reorient=True)
-                            gen = glob.glob(os.path.join(nifti_out, "*.nii.gz"))
-                            if gen:
-                                file_path = gen[0]
-                                is_nifti = True
-                        except:
-                            pass
 
-                if not file_path:
-                    print(f"     [Info] Zip {keyword} contained no valid images (likely reports/PDFs).")
-                    continue # Try next keyword
-
-                # C. Load & Save
-                img = nib.load(file_path)
-                img = nib.as_closest_canonical(img) # Fix orientation
-                data = img.get_fdata()
-
-                # Ensure mask is 0-1 (Binary) or Class labels
-                # If data is [0, 255], map 255 -> 1
-                if np.max(data) > 1:
-                    data = (data > 0).astype(np.float32) # Binarize
-                
-                save_path = os.path.join(output_dir, f"{patient_id}.npy")
-                np.save(save_path, data.astype(np.uint8))
-                print(f"  [Success] Saved mask from {keyword} (Shape: {data.shape})")
-                
-                found_success = True
-                break # Stop checking other keywords for this patient
-
-            except Exception as e:
-                print(f"     [Error] Failed processing {keyword}: {e}")
-    
-    if not found_success:
-        print(f"  [Failure] No usable mask found for {patient_id} in {CANDIDATE_KEYWORDS}")
-
-def main_bis():
-    mask_out_dir = os.path.join(OUTPUT_ROOT, "mask")
-    os.makedirs(mask_out_dir, exist_ok=True)
-    
-    if not os.path.exists(SOURCE_ROOT):
-        print(f"Error: Source {SOURCE_ROOT} not found.")
+    # --- 1. Load Tumor Mask (Targeting cleaned_c3) ---
+    mask_zip = os.path.join(patient_dir, "tissue_classes.zip")
+    if not os.path.exists(mask_zip):
+        print(f"  [Skipped] No tissue_classes.zip")
         return
 
+    with tempfile.TemporaryDirectory() as temp_dir:
+        with zipfile.ZipFile(mask_zip, 'r') as z:
+            z.extractall(temp_dir)
+        
+        # UPDATED: Look for cleaned_c3*.nii
+        mask_files = glob.glob(os.path.join(temp_dir, "**", f"*{TARGET_MASK_PATTERN}*.nii*"), recursive=True)
+        
+        if not mask_files:
+            print(f"  [Error] No mask matching '{TARGET_MASK_PATTERN}' found.")
+            return
+            
+        mask_img = nib.load(mask_files[0])
+        mask_img = nib.as_closest_canonical(mask_img)
+        mask_data = mask_img.get_fdata()
+        
+        # Binarize (assuming probabilistic map)
+        mask_data = (mask_data > 0.5).astype(np.uint8)
+
+        # --- 2. Load T1 Scan ---
+        t1_zips = glob.glob(os.path.join(patient_dir, "*IR_PREP*.zip"))
+        if not t1_zips:
+             print("  [Error] No T1 zip.")
+             return
+             
+        t1_extract_dir = os.path.join(temp_dir, "t1_data")
+        os.makedirs(t1_extract_dir, exist_ok=True)
+        with zipfile.ZipFile(t1_zips[0], 'r') as z:
+            z.extractall(t1_extract_dir)
+        
+        candidates = glob.glob(os.path.join(t1_extract_dir, "**", "*.nii*"), recursive=True)
+        # Filter out anything that looks like a mask file to be safe
+        valid_candidates = [f for f in candidates if not any(x in os.path.basename(f) for x in ['c1', 'c2', 'c3', 'c4', 'c5', 'tissue', 'cleaned'])]
+        
+        t1_path = None
+        if valid_candidates:
+            t1_path = valid_candidates[0]
+        else:
+            # Dicom Fallback
+            best_dir, max_f = None, 0
+            for root, _, files in os.walk(t1_extract_dir):
+                dicoms = [f for f in files if f.endswith('.dcm') or "." not in f]
+                if len(dicoms) > max_f:
+                    max_f = len(dicoms)
+                    best_dir = root
+            if best_dir:
+                try:
+                    conv_dir = os.path.join(t1_extract_dir, "converted")
+                    os.makedirs(conv_dir, exist_ok=True)
+                    dicom2nifti.convert_directory(best_dir, conv_dir, compression=True, reorient=True)
+                    gen = glob.glob(os.path.join(conv_dir, "*.nii*"))
+                    if gen: t1_path = gen[0]
+                except: pass
+
+        if not t1_path: return
+
+        t1_img = nib.load(t1_path)
+        t1_img = nib.as_closest_canonical(t1_img)
+        t1_data = t1_img.get_fdata()
+
+        # --- 3. Resize/Resample ---
+        if t1_data.shape != mask_data.shape:
+            print(f"  -> Resizing T1 to match Mask...")
+            import nibabel.processing
+            t1_img = nibabel.processing.resample_from_to(t1_img, mask_img, order=1)
+            t1_data = t1_img.get_fdata()
+
+        # --- 4. PRE-PROCESSING CHAIN ---
+        
+        # A. Create Body Mask (Ignore background padding)
+        body_mask = create_body_mask(t1_data)
+        
+        # B. Bias Field Correction (masked)
+        t1_data = apply_bias_correction(t1_data, body_mask)
+        
+        # C. Robust Normalization (masked)
+        t1_data = robust_normalize(t1_data, body_mask)
+        
+        np.save(os.path.join(output_dir_img, f"{patient_id}.npy"), t1_data.astype(np.float32))
+        np.save(os.path.join(output_dir_mask, f"{patient_id}.npy"), mask_data.astype(np.uint8))
+        
+        print(f"  [Success] Saved {patient_id}.npy")
+
+def main():
+    img_out = os.path.join(OUTPUT_ROOT, "raw_cleaned")
+    mask_out = os.path.join(OUTPUT_ROOT, "mask")
+    os.makedirs(img_out, exist_ok=True)
+    os.makedirs(mask_out, exist_ok=True)
+
     patient_folders = [f for f in os.listdir(SOURCE_ROOT) if os.path.isdir(os.path.join(SOURCE_ROOT, f))]
-    
     for pid in patient_folders:
-        process_patient_mask(pid, os.path.join(SOURCE_ROOT, pid), mask_out_dir)
+        try:
+            process_patient(pid, os.path.join(SOURCE_ROOT, pid), img_out, mask_out)
+        except Exception as e:
+            print(f"  [Crash] {pid}: {e}")
 
-
-import os
-import numpy as np
 import matplotlib.pyplot as plt
-from torchvision import transforms
+import numpy as np
+slices_dict = {
+            "17904": range(165, 205), "18428": range(177, 213), "18582": range(160, 190), 
+            "18638": range(160, 212), "18675": range(140, 200), "18716": range(135, 190), 
+            "18756": range(150, 205), "18863": range(130, 190), "18886": range(120, 180), 
+            "18975": range(170, 194), "19015": range(158, 195), "19085": range(155, 195), 
+            "19275": range(184, 213), "19277": range(158, 209), "19357": range(158, 210), 
+            "19398": range(164, 200), "19567": range(160, 200), "19423": range(142, 200),
+            "19628": range(147, 210), "19691": range(155, 200), "19723": range(140, 170), 
+            "19849": range(150, 180)
+        } 
 
-mask_path = "./data/teeth_masks/CBCT_I23938_N22_mask.npy"
-mask = np.load(mask_path)  # shape: (256, 256, 156)
+for id in slices_dict:
+    brain_file = f"./data/mri_dataset/Tumour_Processed/raw_cleaned/{id}.npy"
+    mask_file = f"./data/mri_dataset/Tumour_Processed/mask/{id}.npy"
 
-print(f"Mask Shape: {mask.shape}")
-
-print(mask.dtype, np.min(mask), np.max(mask))
-
-mid_slice = mask.shape[0] // 2
-slice_img = mask[mid_slice, :, :]  # ensure uint8 for PIL
-
-processed_img = slice_img
-
-plt.imshow(processed_img, cmap='gray')
-plt.title(f"Axial Slice {mid_slice}")
-plt.savefig("./data/tooth.png")
-
-mask_path = "./data/teeth_volume/CBCT_I23938_N22.npy"
-mask = np.load(mask_path)  # shape: (256, 256, 156)
-
-print(f"Mask Shape: {mask.shape}")
-
-print(mask.dtype, np.min(mask), np.max(mask))
-
-mid_slice = mask.shape[0] // 2
-slice_img = mask[mid_slice, :, :]  # ensure uint8 for PIL
-
-processed_img = slice_img
-
-plt.imshow(processed_img, cmap='gray')
-plt.title(f"Axial Slice {mid_slice}")
-plt.savefig("./data/tooth_0.png")
+    brain_data = np.load(brain_file)
+    mask_data = np.load(mask_file)
+    idx = np.random.choice(list(slices_dict[id]))
+    plt.figure(figsize=(12, 6))
+    plt.subplot(1, 2, 1)
+    plt.title("Brain Scan Slice")
+    plt.imshow(brain_data[:, :, idx], cmap='gray')
+    plt.axis('off')
+    plt.subplot(1, 2, 2)
+    plt.title("Tumor Mask Slice")
+    plt.imshow((mask_data[:, :, idx] > 0).astype(float), cmap='gray')
+    print(f"{id}", mask_data[:, :, idx].max(), mask_data[:, :, idx].min(), np.percentile(mask_data[:, :, idx], 50))
+    plt.axis('off')
+    plt.savefig(f"./data/visualization_{id}.png")

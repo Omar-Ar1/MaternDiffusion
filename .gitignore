@@ -41,6 +41,7 @@ teeth_volume/
 teeth_masks/
 mri_dataset/
 leather_dataset/
+data/Tumour_Dataset/
 
 # Ignore specific large file types anywhere in the repo
 *.npy

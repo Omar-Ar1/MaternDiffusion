@@ -149,9 +149,18 @@ class AnomalousMRIDataset(Dataset):
             transforms.CenterCrop((175, 240)),
             transforms.Resize(shape, transforms.InterpolationMode.BILINEAR),
             transforms.ToTensor(),
-            transforms.Normalize((0.5,), (0.5,)) # Fixed Tuple
+            transforms.Normalize((0.5,), (0.5,)), # Fixed Tuple
+            transforms.RandomRotation(degrees=(-90, -90)),
         ]) if not transform else transform
 
+        self.transform_mask = transforms.Compose([
+                    transforms.ToPILImage(),
+                    transforms.CenterCrop((175, 240)),
+                    transforms.Resize(shape, transforms.InterpolationMode.NEAREST),
+                    transforms.ToTensor(), 
+                    transforms.RandomRotation(degrees=(-90, -90)),
+                ])
+        
         self.shape = shape
         self.slice_selection = slice_selection
         self.root_dir = root_dir
@@ -163,10 +172,10 @@ class AnomalousMRIDataset(Dataset):
             "18756": range(150, 205), "18863": range(130, 190), "18886": range(120, 180), 
             "18975": range(170, 194), "19015": range(158, 195), "19085": range(155, 195), 
             "19275": range(184, 213), "19277": range(158, 209), "19357": range(158, 210), 
-            "19398": range(164, 200), "19567": range(160, 200), 
+            "19398": range(164, 200), "19567": range(160, 200), "19423": range(142, 200),
             "19628": range(147, 210), "19691": range(155, 200), "19723": range(140, 170), 
             "19849": range(150, 180)
-        } #"19423": range(142, 200),
+        } 
 
         # Select Source Folder
         source_folder = "raw_cleaned" if cleaned else "raw"
@@ -254,12 +263,12 @@ class AnomalousMRIDataset(Dataset):
             processed_masks = []
             
             for i in tumor_range:
-                s_img = image[i, ...]
-                s_mask = img_mask[i, ...]
+                s_img = image[:, :,i]
+                s_mask = img_mask[:, :, i]
                 
                 if self.transform:
                     s_img = self.transform(s_img)
-                    s_mask = self.transform(s_mask)
+                    s_mask = self.transform_mask(s_mask)
                 
                 processed_slices.append(s_img)
                 processed_masks.append(s_mask)

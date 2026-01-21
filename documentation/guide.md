@@ -1,204 +1,197 @@
-This documentation package provides a comprehensive guide to the **Pathology Detection** repository. It is designed to help new contributors, researchers, and developers understand the architecture, data flow, and usage of this 3D Anomaly Detection system.
+This is a comprehensive, technical documentation package for the **Pathology Detection** repository. It is written for developers and researchers who need to understand the internal mechanics, extend the functionality, or replicate the results.
 
 ---
 
-# Project Documentation: 3D Dental Pathology Detection via Diffusion Models
+# **Technical Documentation: 3D Dental Pathology Detection**
 
-## 1. Project Overview
+## **1. System Architecture Overview**
 
-This repository implements a **3D Anomaly Detection System** specifically designed for dental pathologies (e.g., caries, lesions) using Volumetric Data (CBCT/MRI).
+This system implements an unsupervised anomaly detection pipeline for 3D volumetric medical data (CBCT/MRI). It relies on **Generative Reconstruction**: the model is trained only on healthy anatomy and fails to reconstruct anomalous (pathological) regions, making them detectable via residual error maps.
 
-**Core Methodology:**
-The system primarily utilizes **Denoising Diffusion Probabilistic Models (DDPM)** trained solely on *healthy* tooth volumes. During inference, the model attempts to reconstruct input volumes. Since the model has only learned the distribution of healthy anatomy, it fails to accurately reconstruct pathological features. The difference (residual) between the input and the reconstruction highlights the anomaly.
+### **Core Components**
 
-**Key Features:**
-
-* **3D Diffusion & VAE Architectures:** Specialized 3D U-Nets and VAEs for volumetric data.
-* **Advanced Noise Schedulers:** Support for Gaussian, Matern, and Simplex noise (efficient for 3D textures).
-* **Robust Evaluation:** Automated threshold calibration, uncertainty estimation via Monte Carlo sampling, and voxel-wise anomaly mapping.
-* **Medical Data Handling:** Patient-level stratification to prevent data leakage and support for sparse pathological datasets.
-
----
-
-## 2. Directory Structure & Architecture
-
-The codebase is organized into a modular structure separating configuration, data, modeling, and execution logic.
-
-### `src/pathology/`
-
-The core library of the project.
-
-* **`config/`**: Centralized configuration management.
-* `defaults.py`: Defines command-line arguments for training (e.g., learning rate, epochs) and inference (e.g., thresholds, `t*`). It separates `get_train_parser` and `get_inference_parser` to ensure clean argument handling.
+1. **Data Ingestion**: 3D volume loading, dynamic bit-depth normalization, and strict patient-level splitting to prevent leakage.
+2. **Generative Models**:
+* **Diffusion (DDPM)**: Uses a 3D U-Net with Simplex/Matern noise injection for structurally coherent noise.
+* **VAE**: A 3D Variational Autoencoder with spatial latents.
 
 
-* **`data/`**: Data loading and preprocessing.
-* `dataset.py`: Contains `ToothNPYDataset`. It handles loading `.npy` volumes, dynamic normalization (12-bit vs 16-bit support), and crucial patient-level splitting to ensure valid validation.
-* `mri_data.py`: Loaders for MRI datasets (NIfTI/NPY), supporting slice selection strategies.
-
-
-* **`models/`**: Neural network architectures.
-* `diffusion.py`: Implements `GaussianDiffusion` logic, including `q_sample` (forward noise) and `p_sample`/`ddim_sample` (reverse denoising).
-* `vae.py`: A 3D Variational Autoencoder implementation with spatial latent representations.
-* `cnn.py`: Baselines including ResNet3D, DenseNet3D, and EfficientNet3D.
-
-
-* **`engine/`**: PyTorch Lightning training logic.
-* `trainer_diffusion.py`: The `DiffusionSystem` class defines the training step (MSE loss between predicted and actual noise), validation visualization, and EMA (Exponential Moving Average) weight handling.
-
-
-* **`utils/`**: Helper functions.
-* `anomaly.py`: The "brain" of the inference phase. Handles reconstruction error calculation (MSE/SSIM), smoothing, and uncertainty mapping.
-
-
-
-### `scripts/`
-
-Executable entry points for the workflow.
-
-* `train_diffusion.py`: Main training script for the diffusion model.
-* `inference_diffusion.py`: Script for loading checkpoints, finding the optimal noise level, and generating anomaly scores.
-* `train_vae.py`: Training script for the VAE baseline.
-* `compute_metrics.py`: Standalone metric calculation.
+3. **Training Engine**: Built on PyTorch Lightning, managing EMA (Exponential Moving Average) weights and distributed training.
+4. **Inference Engine**: Automates optimal noise level selection (), Monte Carlo uncertainty estimation, and voxel-wise anomaly mapping.
 
 ---
 
-## 3. Data Pipeline & Logic
+## **2. Directory Structure & Code Map**
 
-The system relies on a specific data format and directory structure.
+### **Root Directory**
 
-### Expected Input Format
+* `pyproject.toml`: Build system configuration (setuptools).
+* `.gitignore`: Git exclusion rules.
 
-* **Format:** `.npy` (NumPy arrays).
-* **Naming Convention:** `VolumeID_NXX.npy` (where `VolumeID` is the patient/scan ID and `XX` is the tooth number).
-* **Folder Structure:**
-```text
-data_root/
-├── volume1_N11.npy
-├── volume1_N12.npy
-└── ...
-mask_root/
-├── volume1_N11_mask.npy
-└── ...
+### **`scripts/` (Entry Points)**
 
-```
+* `train_diffusion.py`: Main entry point for training DDPM. Handles dataset instantiation and Lightning Trainer setup.
+* `train_vae.py`: Training script for the VAE baseline, including ELBO/SSIM loss logic.
+* `inference_diffusion.py`: Performs restoration-based anomaly detection. Loads checkpoints, calculates , and saves error maps.
+* `compute_metrics.py`: Advanced metric calculation (FID) using a custom DINOv3 volume encoder for 2.5D feature extraction.
+* `snr_analysis.py`, `prepare_data.py`: Aux utilities for data analysis.
 
+### **`src/pathology/` (Core Library)**
 
+#### **`config/`**
 
-### Preprocessing Flow (`dataset.py`)
+* `defaults.py`: Centralized argument parsing. Defines distinct parsers for training (`get_train_parser`) and inference (`get_inference_parser`) to strictly separate concerns.
 
-1. **Loading:** Volumes are loaded and cast to float.
-2. **Dynamic Normalization:** The code detects if the volume is 12-bit (max 4095) or 16-bit and normalizes it to the range `[-1, 1]`.
-3. **Splitting:**
-* **Healthy Data:** Split into Train/Val/Test. Crucially, the split is **group-wise by CBCT ID**. This means all teeth from "Patient A" go into *only* one split to avoid data leakage.
-* **Pathological Data:** Split into Val/Test. It explicitly excludes patients present in the Healthy Train/Val sets to ensure the model is tested on unseen individuals.
+#### **`data/`**
+
+* `dataset.py`: **Critical**. Implements `ToothNPYDataset`. Handles:
+* **Normalization**: Detects 12-bit vs 16-bit range automatically.
+* **Stratification**: `groupwise_split_by_cbct` ensures all teeth from one patient stay in the same split.
 
 
+* `mri_data.py`: Loaders for NIfTI/MRI data.
+* `transforms.py`: Monai-based 3D augmentations (Affine, Flip, Gaussian Noise).
+* `data_utils.py`: `parse_batch` standardizes unpacking tuples `(vol, mask, id, info)` across healthy/pathological datasets.
 
----
+#### **`models/`**
 
-## 4. Model Architecture: 3D Diffusion
-
-### The Network (`UNet3D_Eps`)
-
-The backbone is a 3D U-Net that predicts the noise  added to the image.
-
-* **Conditioning:** Time embeddings (sinusoidal) and optional Tooth ID embeddings (using FDI notation factors: type, jaw, side) are injected via FiLM (Feature-wise Linear Modulation) layers.
-* **Attention:** Includes Flash Attention blocks in the bottleneck and lower decoder stages for global context.
-
-### The Diffusion Process (`GaussianDiffusion`)
-
-* **Forward Process ():** Adds noise to the healthy image.
-* *Noise Types:* Supports standard Gaussian, but also **Simplex** and **Matern** noise. These correlated noise types better simulate the biological texture of teeth/tissues in 3D, making the denoising task more representative of real anomaly correction.
+* `diffusion.py`: `GaussianDiffusion` class. Implements `q_sample` (add noise), `p_sample` (denoise), and `ddim_sample` (accelerated inference).
+* **Conditioning**: Uses `UNet3D_Eps` with FiLM layers for time and tooth ID embeddings.
 
 
-* **Reverse Process ():** The network predicts the noise. The system uses **DDIM sampling** (Denoising Diffusion Implicit Models) for faster deterministic sampling during inference.
+* `vae.py`: `VAE3D` with spatial latent dimensions () to preserve localization info.
+* `ema.py`: `EMA` class. Maintains a shadow copy of model weights, updated via linear interpolation (`lerp_`) for stable validation.
+* `cnn.py`: Standard 3D baselines (ResNet3D, DenseNet121) for supervised comparison.
 
----
+#### **`engine/`**
 
-## 5. Workflow Guide
+* `trainer_diffusion.py`: PyTorch Lightning module.
+* **Training Step**: Computes MSE between predicted noise  and actual noise .
+* **Validation Step**: Swaps standard weights for EMA weights to compute loss, then swaps back.
 
-### Phase 1: Training (Healthy Data Only)
 
-To train the model to learn the distribution of healthy teeth.
+* `callbacks.py`: `AnomalyEvaluationCallback`. Periodically halts training to run a full anomaly detection pass (finding optimal ) on the validation set.
 
-**Command:**
+#### **`utils/` (Math & Logic)**
 
-```bash
-python scripts/train_diffusion.py \
-  --data_root ./data/teeth_volume \
-  --mask_root ./data/teeth_masks \
-  --save_dir runs/my_experiment \
-  --noise_type simplex_fbm \
-  --batch_size 16
+* `anomaly.py`: **The Inference Brain**.
+* `ReconstructionErrorAnalyzer`: Computes anomaly maps via MSE/SSIM + Gaussian Smoothing.
+* `UncertaintyEstimator`: Runs Monte Carlo sampling (multiple reconstruction passes) to estimate epistemic uncertainty.
+* `find_optimal_t_star`: Optimizes the noise level to maximize separation (Cohen's d) between healthy and pathological scores.
 
-```
 
-**Process:**
-
-1. Initializes `ToothNPYDataset` (Healthy=True).
-2. Wraps `UNet3D_Eps` in `DiffusionSystem`.
-3. Trains using MSE loss between predicted noise and added noise.
-4. Saves checkpoints based on Validation EMA Loss.
-
-### Phase 2: Inference & Anomaly Detection
-
-To detect pathologies in new data.
-
-**Command:**
-
-```bash
-python scripts/inference_diffusion.py \
-  --checkpoint runs/my_experiment/checkpoints/last.ckpt \
-  --output_dir results/ \
-  --t_star 250
-
-```
-
-**The Logic ( Strategy):**
-The standard diffusion anomaly detection pipeline implemented here is:
-
-1. **Corrupt:** Take an input volume  (potentially pathological). Add noise up to timestep  (a hyperparameter, e.g., 250/1000).
-2. **Denoise:** Use the model to reverse the process from  back to .
-3. **Compare:** If the tooth was healthy, it will persist as is. If pathological, it will look "healed" (healthy), creating a large difference map.
-
-### Phase 3: Evaluation
-
-Calculated automatically in `inference_diffusion.py` or via `compute_metrics.py`.
-
-* **Metrics:** AUROC, AUPRC, Sensitivity, Specificity.
-* **Thresholding:** The system automatically calibrates the decision threshold using the *Healthy Validation* set (e.g., setting threshold at 95th percentile of healthy reconstruction errors).
-* **Visuals:** Generates slices showing Input, Reconstruction, Error Map, and Uncertainty Map.
+* `simplex_noise.py`: Generates 3D Simplex noise (raw, fractal, or gaussianized) to simulate tissue texture better than Gaussian noise. Includes `Cached`, `Async`, and `OnTheFly` generators.
+* `matern_noise.py`: FFT-based generation of Matern-correlated noise, providing control over roughness/smoothness.
+* `schedulers.py`: Beta schedules for VAE (Cyclic Annealing).
 
 ---
 
-## 6. Key Utility: `anomaly.py`
+## **3. Detailed Workflow & Data Flow**
 
-This module is critical for interpreting results.
+### **A. Data Pipeline (`src/pathology/data/dataset.py`)**
 
-* **`ReconstructionErrorAnalyzer`**:
-* Computes the "Anomaly Map".
-* Supports `mse`, `mae`, or `combined` (MAE + Structural Similarity Index SSIM).
-* Applies a 3D Gaussian smoothing kernel to the error map to reduce noise and highlight contiguous anomaly regions.
+1. **Input**: NPY files (`VolID_NXX.npy`).
+2. **Loading**: Checks bit-depth. If `max > 4095`, assumes 16-bit (norm by 65535); else 12-bit (norm by 4095). Maps to `[-1, 1]`.
+3. **Splitting Logic**:
+* **Healthy**: Uses `groupwise_split_by_cbct`. All volumes from `Patient_X` go to *either* Train, Val, or Test.
+* **Pathological**: Explicitly excludes any `Patient_X` found in the Healthy Train/Val splits.
 
 
-* **`UncertaintyEstimator`**:
-* Since diffusion is stochastic, we can sample multiple times.
-* High variance between samples often correlates with anomalies or out-of-distribution data. This script runs Monte Carlo sampling to generate an uncertainty map alongside the error map.
+4. **Output**: Dictionary `{'volume': ..., 'mask': ...}` converted to Tensor.
+
+### **B. Training Loop (Diffusion)**
+
+1. **Initialization**: `scripts/train_diffusion.py` initializes `GaussianDiffusion` with specific noise config (e.g., `simplex_raw`).
+2. **Forward Pass (`q_sample`)**:
+* Samples time .
+* Generates noise  using `AsyncSimplexNoise` or `MaternNoise`.
+* Corrupts input : .
+
+
+3. **Reverse Pass (Model)**:
+* `UNet3D_Eps` receives  and  (and optional `tooth_id`).
+* Predicts .
+
+
+4. **Loss**: `diffusion_loss` computes MSE(). Supports mask weighting to prioritize tooth region over background.
+5. **EMA**: `trainer_diffusion.py` updates EMA weights at batch end.
+
+### **C. Inference & Anomaly Detection Algorithm**
+
+Located in `inference_diffusion.py` and `src/pathology/utils/anomaly.py`.
+
+1. **Selection of **:
+* Iterates over candidate  values (e.g., 100, 200, ...).
+* For each , reconstructs a subset of Healthy and Pathological validation data.
+* Computes Anomaly Scores.
+* Selects  that maximizes **Cohen's d** (statistical separation) between Healthy and Pathological distributions.
+
+
+2. **Restoration**:
+* Input  (potentially pathological).
+* Add noise to : .
+* Denoise using DDIM: .
+
+
+3. **Error Mapping**:
+* Compute voxel-wise difference: .
+* Apply 3D Gaussian Smoothing () to reduce noise.
+
+
+4. **Uncertainty (Optional)**:
+* Repeat restoration  times with different noise samples at .
+* Uncertainty map = Pixel-wise Standard Deviation of reconstructions.
+
+
+5. **Scoring**:
+* Aggregate map (Mean/Max/Percentile) to get a scalar anomaly score.
+* Compare against threshold calibrated on Healthy Validation data (e.g., 95th percentile).
 
 
 
 ---
 
-## 7. Notes on Missing Assets
+## **4. Configuration & Parameters**
 
-To run this code, you must provide:
+Configuration is handled via `argparse` in `src/pathology/config/defaults.py`.
 
-1. **Data:** The code expects specific JSON metadata files (`teeth_cbct.json`, `folder_structure.json`) and the `.npy` volume directories.
-2. **Checkpoints:** No pre-trained `.ckpt` files are included. You must train a model from scratch using Phase 1.
+### **Critical Arguments**
 
-## 8. Best Practices for Extensions
+| Argument | Default | Description |
+| --- | --- | --- |
+| `--noise_type` | `gaussian` | Type of noise for diffusion: `gaussian`, `simplex_raw`, `simplex_fbm`, `matern`. |
+| `--shape` | `(64, 64, 32)` | Input volume dimensions (H, W, D). |
+| `--diffusion_steps` | `1000` | Total steps () for diffusion. |
+| `--anomaly_metric` | `combined` | Metric for error map: `mse`, `mae`, `ssim`, or `combined` (MAE+SSIM). |
+| `--target_fpr` | `0.05` | Target False Positive Rate for threshold calibration. |
+| `--octaves` | `6` | Complexity of Simplex noise (higher = more fine-grained texture). |
+| `--use_mask_weighting` | `False` | If True, loss is weighted higher inside the tooth mask during training. |
 
-* **Adding New Noise Types:** Modify `src/pathology/models/diffusion.py`. Add the generator logic in `__init__` and handle the sampling in `_get_noise`.
-* **Changing Anomaly Metric:** Edit `ReconstructionErrorAnalyzer` in `src/pathology/utils/anomaly.py`. Currently, it supports combining pixel-wise error with SSIM. You could add perceptual loss (LPIPS) here.
-* **New Data Modalities:** Create a new dataset class in `src/pathology/data/` similar to `ToothNPYDataset`, ensuring you handle the 3D normalization and splitting correctly.
+---
+
+## **5. How to Extend**
+
+### **Adding a New Noise Type**
+
+1. Define the generator in a new file under `src/pathology/utils/`.
+2. Register the noise type in `GaussianDiffusion.__init__` in `src/pathology/models/diffusion.py`.
+3. Add arguments to `src/pathology/config/defaults.py` if needed.
+
+### **Adding a New Anomaly Metric**
+
+1. Modify `ReconstructionErrorAnalyzer` in `src/pathology/utils/anomaly.py`.
+2. Add a new method (e.g., `_compute_lpips`) and register it in `compute_error_map`.
+
+### **Customizing the U-Net**
+
+1. Modify `UNet3D_Eps` in `src/pathology/models/diffusion.py`.
+2. To add Attention at different resolutions, modify the `self.downX` and `self.mid` definitions.
+
+---
+
+## **6. Troubleshooting & Notes**
+
+* **Memory Issues**: Simplex noise generation can be memory-intensive. Use `--noise_type simplex_raw` with `AsyncSimplexNoise` (default in code) to offload generation to CPU threads.
+* **Data Leakage**: The system prints a warning "WARNING: CBCT overlap detected!" if patient IDs overlap between splits. **Do not ignore this**.
+* **NaN Losses**: If using mixed precision (`--amp`), ensure your data is strictly in `[-1, 1]`. Outliers in medical data can cause gradient explosions.
+* **Missing Assets**: You must provide `teeth_cbct.json` and `folder_structure.json` in `data/`. These map filenames to patient metadata.

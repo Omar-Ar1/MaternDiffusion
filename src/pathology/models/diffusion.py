@@ -28,7 +28,8 @@ class GaussianDiffusion(nn.Module):
         self.model = model
         self.timesteps = getattr(args, "diffusion_steps", 1000)
         self.beta_schedule = getattr(args, "beta_schedule", "cosine")
-        
+        self.device = device
+
         # Beta schedule
         if self.beta_schedule == 'cosine':
             self.betas = self._cosine_beta_schedule(self.timesteps)
@@ -51,39 +52,73 @@ class GaussianDiffusion(nn.Module):
         )
         
         # ============ Initialize Noise Generator (Simplex / Gaussian) ============
-        noise_type = getattr(args, 'noise_type', 'gaussian')
-        noise_args = getattr(args, "noise_config", {})
+        self.noise_type = getattr(args, 'noise_type', 'gaussian')
+        self.noise_args = getattr(args, "noise_config", {})
 
-        if noise_type in ["simplex_raw", "simplex_raw_gauss", "simplex_fbm", "simplex_fbm_gauss"]:
+        if self.noise_type in ["simplex_raw", "simplex_raw_gauss", "simplex_fbm", "simplex_fbm_gauss"]:
             print("[GaussianDiffusion] Initializing AsyncSimplexNoise...")
             self.noise_generator = AsyncSimplexNoise(
-                noise=noise_type,
-                shape=noise_args.get('shape', (64, 64, 32)),
-                batch_size=noise_args.get('noise_batch_size', 8),
-                queue_size=noise_args.get('queue_size', 64),
-                octaves=noise_args.get('octaves', 6),
-                lacunarity=noise_args.get('lacunarity', 2.0),
-                gain=noise_args.get('gain', 0.5),
-                base_freq=noise_args.get('base_freq', 1/64),
+                noise=self.noise_type,
+                shape=self.noise_args.get('shape', (64, 64, 32)),
+                batch_size=self.noise_args.get('noise_batch_size', 8),
+                queue_size=self.noise_args.get('queue_size', 1), #64
+                octaves=self.noise_args.get('octaves', 6),
+                lacunarity=self.noise_args.get('lacunarity', 2.0),
+                gain=self.noise_args.get('gain', 0.5),
+                base_freq=self.noise_args.get('base_freq', 1/64),
                 device=device,
-                seed_offset=noise_args.get('seed_offset', 0),
-                num_workers=noise_args.get('num_workers', 2)
+                seed_offset=self.noise_args.get('seed_offset', 0),
+                num_workers=self.noise_args.get('num_workers', 2)
             )
         
-        elif noise_type == 'gaussian':
+        elif self.noise_type == 'gaussian':
             print("[GaussianDiffusion] Using standard Gaussian noise")
             self.noise_generator = None
-        elif noise_type == 'matern':
+        elif self.noise_type == 'matern':
             print("[GaussianDiffusion] Using Gaussian noise with Matern Covarinace")
             self.noise_generator = MaternNoise(
-                shape=tuple(noise_args.get('shape', (64, 64, 32))),
-                smoothness=noise_args.get('smoothness', 1.5),
-                length_scale=noise_args.get('length_scale', 5.0),
+                shape=tuple(self.noise_args.get('shape', (64, 64, 32))),
+                smoothness=self.noise_args.get('smoothness', 1.5),
+                length_scale=self.noise_args.get('length_scale', 5.0),
                 device=device,
             )
         else:
-            raise ValueError(f"Unknown noise_type: {noise_type}")
+            raise ValueError(f"Unknown noise_type: {self.noise_type}")
     
+    def reset_noise(self, args):
+        # ============ Initialize Noise Generator (Simplex / Gaussian) ============
+        self.noise_type = getattr(args, 'noise_type', 'gaussian')
+        self.noise_args = getattr(args, "noise_config", {})
+
+        if self.noise_type in ["simplex_raw", "simplex_raw_gauss", "simplex_fbm", "simplex_fbm_gauss"]:
+            print("[GaussianDiffusion] Initializing AsyncSimplexNoise...")
+            self.noise_generator = AsyncSimplexNoise(
+                noise=self.noise_type,
+                shape=self.noise_args.get('shape', (64, 64, 32)),
+                batch_size=self.noise_args.get('noise_batch_size', 8),
+                queue_size=self.noise_args.get('queue_size', 1), # 64
+                octaves=self.noise_args.get('octaves', 6),
+                lacunarity=self.noise_args.get('lacunarity', 2.0),
+                gain=self.noise_args.get('gain', 0.5),
+                base_freq=self.noise_args.get('base_freq', 1/64),
+                device=self.device,
+                seed_offset=self.noise_args.get('seed_offset', 0),
+                num_workers=self.noise_args.get('num_workers', 2)
+            )
+        
+        elif self.noise_type == 'gaussian':
+            print("[GaussianDiffusion] Using standard Gaussian noise")
+            self.noise_generator = None
+        elif self.noise_type == 'matern':
+            print("[GaussianDiffusion] Using Gaussian noise with Matern Covarinace")
+            self.noise_generator = MaternNoise(
+                shape=tuple(self.noise_args.get('shape', (64, 64, 32))),
+                smoothness=self.noise_args.get('smoothness', 1.5),
+                length_scale=self.noise_args.get('length_scale', 5.0),
+                device=self.device,
+            )
+        else:
+            raise ValueError(f"Unknown noise_type: {self.noise_type}")  
     @staticmethod
     def _cosine_beta_schedule(timesteps, s=0.008):
         """Cosine schedule from Improved DDPM."""
