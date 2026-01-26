@@ -26,6 +26,17 @@ class DiffusionSystem(pl.LightningModule):
         # Initialize EMA
         self.ema = EMA(self.model.model, decay=getattr(config, 'ema_decay', 0.9999))
 
+    def setup(self, stage: str):
+        """Handle compilation and other setup tasks after GPU pinning."""
+        if getattr(self.config, 'compile', True):
+            print(f"[Rank {self.global_rank}] Compiling inner model...")
+            # We compile the U-Net inside the GaussianDiffusion
+            self.model.model = torch.compile(
+                self.model.model,
+                mode=getattr(self.config, 'compile_mode', 'max-autotune'),
+                dynamic=getattr(self.config, 'compile_dynamic', False)
+            )
+
     def training_step(self, batch, batch_idx):
         x0, mask, tooth_id, _ = parse_batch(batch, self.device)
         
@@ -40,6 +51,33 @@ class DiffusionSystem(pl.LightningModule):
 
     def on_train_batch_end(self, outputs, batch, batch_idx):
         self.ema.update()
+
+    def on_after_backward(self):
+        """Log gradient norms and histograms if enabled"""
+        if self.config.log_gradients and self.global_step % self.config.log_every == 0:
+            # 1. Total Global Gradient Norm
+            grad_norm = 0.0
+            for p in self.model.parameters():
+                if p.grad is not None:
+                    grad_norm += p.grad.data.norm(2).item() ** 2
+            grad_norm = grad_norm ** 0.5
+            self.log('grad/total_norm', grad_norm, on_step=True)
+
+            # 2. Layer-wise Norms (Strategically selected for monitoring)
+            for name, param in self.model.named_parameters():
+                if param.grad is not None:
+                    # Filter for critical paths:
+                    # - 'time_mlp', 'label_emb', 'film': Conditioning flow
+                    # - 'mid': Bottleneck stability
+                    # - 'in_conv', 'down1', 'up1': Input/Output boundaries
+                    # - 'out': Final residual prediction
+                    targets = ['time_mlp', 'label_emb', 'film', 'mid', 'in_conv', 'down1', 'up1', 'out']
+                    if any(x in name for x in targets):
+                        self.log(f'grad_norm/{name}', param.grad.data.norm(2), on_step=True)
+                        
+                        if self.config.log_histograms and self.global_step % (self.config.log_every * 10) == 0:
+                            self.logger.experiment.add_histogram(f'grads/{name}', param.grad.data, self.global_step)
+                            self.logger.experiment.add_histogram(f'weights/{name}', param.data, self.global_step)
 
     def validation_step(self, batch, batch_idx):
         x0, mask, tooth_id, _ = parse_batch(batch, self.device)
@@ -111,11 +149,31 @@ class DiffusionSystem(pl.LightningModule):
             lr=self.config.lr, 
             weight_decay=self.config.weight_decay
         )
-        scheduler = CosineAnnealingLR(
+        
+        # 1. Linear Warmup Scheduler
+        # Warmup for first 10 epochs (adjust based on total epochs)
+        warmup_epochs = min(10, self.config.epochs // 5)
+        warmup_scheduler = torch.optim.lr_scheduler.LinearLR(
             optimizer, 
-            T_max=self.config.epochs, 
+            start_factor=1e-3, 
+            end_factor=1.0, 
+            total_iters=warmup_epochs
+        )
+        
+        # 2. Main Cosine Scheduler
+        main_scheduler = CosineAnnealingLR(
+            optimizer, 
+            T_max=self.config.epochs - warmup_epochs, 
             eta_min=1e-6
         )
+        
+        # 3. Combine with SequentialLR
+        scheduler = torch.optim.lr_scheduler.SequentialLR(
+            optimizer,
+            schedulers=[warmup_scheduler, main_scheduler],
+            milestones=[warmup_epochs]
+        )
+        
         return {
             "optimizer": optimizer,
             "lr_scheduler": {

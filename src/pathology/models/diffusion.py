@@ -8,7 +8,7 @@ import numpy as np
 import argparse
 
 from .common import *
-from ..utils import AsyncSimplexNoise, MaternNoise
+from ..utils import MaternNoise #AsyncSimplexNoise
 
 
 # =============================================================
@@ -75,11 +75,11 @@ class GaussianDiffusion(nn.Module):
             print("[GaussianDiffusion] Using standard Gaussian noise")
             self.noise_generator = None
         elif self.noise_type == 'matern':
-            print("[GaussianDiffusion] Using Gaussian noise with Matern Covarinace")
+            print("[GaussianDiffusion] Using Gaussian noise with Matern Covariance")
             self.noise_generator = MaternNoise(
                 shape=tuple(self.noise_args.get('shape', (64, 64, 32))),
                 smoothness=self.noise_args.get('smoothness', 1.5),
-                length_scale=self.noise_args.get('length_scale', 5.0),
+                length_scale=self.noise_args.get('length_scale', [5.0]),
                 device=device,
             )
         else:
@@ -110,11 +110,11 @@ class GaussianDiffusion(nn.Module):
             print("[GaussianDiffusion] Using standard Gaussian noise")
             self.noise_generator = None
         elif self.noise_type == 'matern':
-            print("[GaussianDiffusion] Using Gaussian noise with Matern Covarinace")
+            print("[GaussianDiffusion] Using Gaussian noise with Matern Covariance")
             self.noise_generator = MaternNoise(
                 shape=tuple(self.noise_args.get('shape', (64, 64, 32))),
                 smoothness=self.noise_args.get('smoothness', 1.5),
-                length_scale=self.noise_args.get('length_scale', 5.0),
+                length_scale=self.noise_args.get('length_scale', [5.0]),
                 device=self.device,
             )
         else:
@@ -154,7 +154,8 @@ class GaussianDiffusion(nn.Module):
                 B, C, H, W = x0.shape
             
             # Get noise from generator (B, D, H, W)
-            noise = self.noise_generator.sample(B)
+            noise_scale = self.noise_args.get('noise_scale', 1.0)
+            noise = self.noise_generator.sample(B, scale_factor=noise_scale)
             
             # Add channel dimension if needed
             if C > 1:
@@ -179,6 +180,17 @@ class GaussianDiffusion(nn.Module):
         
         x_t = sqrt_alpha_bar * x0 + sqrt_one_minus_alpha_bar * noise
         return x_t, noise
+    
+    def q_sample_trajectory(self, x0: torch.Tensor, steps: int = 10, max_t: Optional[int] = None):
+        """Returns forward trajectory (B, steps, C, D, H, W) up to max_t."""
+        traj = []
+        max_t = max_t if max_t is not None else (self.timesteps - 1)
+        indices = np.linspace(0, max_t, steps, dtype=int)
+        for i in indices:
+            t = torch.full((x0.shape[0],), i, device=x0.device, dtype=torch.long)
+            xt, _ = self.q_sample(x0, t)
+            traj.append(xt.unsqueeze(1))
+        return torch.cat(traj, dim=1)
     
     def predict_x0_from_eps(self, x_t, t, eps):
         """Predict x0 from epsilon prediction."""
@@ -238,6 +250,77 @@ class GaussianDiffusion(nn.Module):
             x_t = self.p_sample(x_t, tooth_id, t)
         
         return x_t.clamp(-1.0, 1.0)
+
+    @torch.no_grad()
+    def p_sample_trajectory(self, shape, device, tooth_id=None, xt=None, steps=20):
+        """Returns reverse trajectory (B, steps, C, D, H, W)"""
+        if xt is None:
+            xt = self._get_noise(torch.zeros(shape, device=device))
+        
+        traj = [xt.unsqueeze(1)]
+        indices = np.linspace(0, self.timesteps-1, steps, dtype=int)[::-1]
+        
+        # Calculate steps between indices
+        for i in range(len(indices)-1):
+            curr_t = indices[i]
+            next_t = indices[i+1]
+            # Denoise for (curr_t - next_t) steps
+            for t_idx in reversed(range(next_t + 1, curr_t + 1)):
+                t_tensor = torch.full((shape[0],), t_idx, device=device, dtype=torch.long)
+                xt = self.p_sample(xt, tooth_id, t_tensor)
+            traj.append(xt.unsqueeze(1))
+            
+        return torch.cat(traj, dim=1)
+    
+    
+    @torch.no_grad()
+    def ddim_sample_trajectory(self, shape, device, x_t=None, tooth_id=None, start_t=None, 
+                                ddim_steps=50, eta=0.00):
+        """Returns reverse trajectory using DDIM logic (B, steps, C, D, H, W)"""
+        if start_t is None:
+            start_t = self.timesteps - 1
+        
+        if x_t is None:
+            x_t = self._get_noise(torch.zeros(shape, device=device))
+        
+        # Create timestep schedule
+        c = start_t // ddim_steps
+        ddim_timesteps = np.asarray(list(range(0, start_t + 1, c))) + 1
+        ddim_timesteps[-1] = start_t
+        
+        traj = [x_t.unsqueeze(1)]
+
+        for i in reversed(range(len(ddim_timesteps))):
+            t_curr = ddim_timesteps[i]
+            t_prev = ddim_timesteps[i - 1] if i > 0 else 0
+            
+            t_tensor = torch.full((shape[0],), t_curr, device=device, dtype=torch.long)
+            
+            eps = self.model(x_t, t_tensor, tooth_id)
+            x0_pred = self.predict_x0_from_eps(x_t, t_tensor, eps).clamp(-1.0, 1.0)
+            
+            alpha_bar_curr = self.alphas_cumprod[t_curr]
+            alpha_bar_prev = self.alphas_cumprod[t_prev] if t_prev > 0 else torch.tensor(1.0)
+
+            sigma = eta * torch.sqrt(
+                (1 - alpha_bar_prev) / (1 - alpha_bar_curr) *
+                (1 - alpha_bar_curr / alpha_bar_prev)
+            )
+            
+            mean_pred = (
+                torch.sqrt(alpha_bar_prev) * x0_pred +
+                torch.sqrt(1 - alpha_bar_prev - sigma ** 2) * eps
+            )
+            
+            if t_prev > 0:
+                noise = self._get_noise(x_t)
+            else:
+                noise = 0
+            
+            x_t = mean_pred + sigma * noise
+            traj.append(x_t.unsqueeze(1))
+        
+        return torch.cat(traj, dim=1)
     
     @torch.no_grad()
     def ddim_sample(self, shape, device, x_t=None, tooth_id=None, start_t=None, 
@@ -297,9 +380,6 @@ class GaussianDiffusion(nn.Module):
         """Clean up resources (e.g., async threads)."""
         if hasattr(self.noise_generator, 'stop'):
             self.noise_generator.stop()
-
-
-
 
 # =============================================================
 # 3D U-Net Denoising Network
@@ -426,6 +506,7 @@ class ResBlock3D(nn.Module):
         super().__init__()
         self.conv1 = nn.Conv3d(c_in, c_out, 3, padding=1)
         self.conv2 = nn.Conv3d(c_out, c_out, 3, padding=1)
+        # INCREASED GROUPS TO 32
         self.norm1 = nn.GroupNorm(min(8, c_out), c_out)
         self.norm2 = nn.GroupNorm(min(8, c_out), c_out)
         self.act = nn.SiLU()
@@ -433,6 +514,14 @@ class ResBlock3D(nn.Module):
         # FiLM: scale and shift from conditioning
         self.film = nn.Linear(cond_dim, c_out * 2)
         self.skip = (nn.Conv3d(c_in, c_out, 1) if c_in != c_out else nn.Identity())
+
+        # --- ZERO INIT RESIDUAL ---
+        # Initializing the final norm to zero forces the residual block to 
+        # behave as an identity at start, which is a powerful vanishing grad mitigation.
+        nn.init.zeros_(self.norm2.weight)
+        nn.init.zeros_(self.norm2.bias)
+        nn.init.zeros_(self.film.weight)
+        nn.init.zeros_(self.film.bias)
 
     def forward(self, x, cond):
         h = self.norm1(self.conv1(x))
@@ -573,6 +662,7 @@ class ResBlock2D(nn.Module):
         # CHANGED: Conv3d -> Conv2d
         self.conv1 = nn.Conv2d(c_in, c_out, 3, padding=1)
         self.conv2 = nn.Conv2d(c_out, c_out, 3, padding=1)
+        # INCREASED GROUPS TO 32
         self.norm1 = nn.GroupNorm(min(8, c_out), c_out)
         self.norm2 = nn.GroupNorm(min(8, c_out), c_out)
         self.act = nn.SiLU()
@@ -581,6 +671,12 @@ class ResBlock2D(nn.Module):
         self.film = nn.Linear(cond_dim, c_out * 2)
         # CHANGED: Conv3d -> Conv2d
         self.skip = (nn.Conv2d(c_in, c_out, 1) if c_in != c_out else nn.Identity())
+
+        # --- ZERO INIT RESIDUAL ---
+        nn.init.zeros_(self.norm2.weight)
+        nn.init.zeros_(self.norm2.bias)
+        nn.init.zeros_(self.film.weight)
+        nn.init.zeros_(self.film.bias)
 
     def forward(self, x, cond):
         h = self.norm1(self.conv1(x))

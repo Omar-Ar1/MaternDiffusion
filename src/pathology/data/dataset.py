@@ -44,8 +44,8 @@ class ToothNPYDataset(Dataset):
                  transform=None, 
                  healthy: bool = True, 
                  split: str = 'train',
-                 val_ratio: float = 0.1,
-                 test_ratio: float = 0.1,
+                 val_ratio: float = 0.15,
+                 test_ratio: float = 0.15,
                  rng_seed: int = 42,
                  splits_dir: str = './data/splits'):
 

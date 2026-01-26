@@ -1,0 +1,11 @@
+{
+    "dataset": "tooth",
+    "rhos": [
+        9.008267861084146,
+        9.008308269162182,
+        9.048281586341016
+    ],
+    "nu": 0.6048537778838206,
+    "anisotropic": true,
+    "recommended_command": "--noise_type matern --length_scale 9.0083 9.0083 9.0483 --smoothness 0.6049"
+}

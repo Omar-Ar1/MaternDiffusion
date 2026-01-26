@@ -86,7 +86,7 @@ class FlashAttnBlock3D(nn.Module):
         self.num_heads = num_heads
         self.head_dim = channels // num_heads
 
-        self.norm = nn.GroupNorm(num_groups=min(8, channels), num_channels=channels, eps=1e-6, affine=True)
+        self.norm = nn.GroupNorm(num_groups=min(32, channels), num_channels=channels, eps=1e-6, affine=True)
         # 1x1x1 conv acts like a pointwise linear over channels
         self.qkv = nn.Conv3d(channels, channels * 3, kernel_size=1, bias=True)
         self.proj = nn.Conv3d(channels, channels, kernel_size=1, bias=True)
@@ -148,7 +148,7 @@ class FlashAttnBlock3D_bis(nn.Module):
         self.num_heads = num_heads
         self.head_dim = channels // num_heads
 
-        self.norm = nn.GroupNorm(min(8, channels), channels, eps=1e-6, affine=True)
+        self.norm = nn.GroupNorm(num_groups=min(32, channels), num_channels=channels, eps=1e-6, affine=True)
         self.qkv = nn.Conv3d(channels, 3 * channels, kernel_size=1, bias=True)
         self.proj = nn.Conv3d(channels, channels, kernel_size=1, bias=True)
 
@@ -219,7 +219,7 @@ class FlashAttnBlock2D(nn.Module):
         self.num_heads = num_heads
         self.head_dim = channels // num_heads
 
-        self.norm = nn.GroupNorm(num_groups=min(8, channels), num_channels=channels, eps=1e-6, affine=True)
+        self.norm = nn.GroupNorm(num_groups=min(32, channels), num_channels=channels, eps=1e-6, affine=True)
         # 1x1 conv acts like a pointwise linear over channels
         # CHANGED: Conv3d -> Conv2d
         self.qkv = nn.Conv2d(channels, channels * 3, kernel_size=1, bias=True)
@@ -312,9 +312,22 @@ class FilmHead(nn.Module):
             nn.SiLU(),
             nn.Linear(max(128, C_out*2), 2*C_out)
         )
+        # --- ZERO INIT TRICK ---
+        # Initialize final projection to zero so that gamma=0 and beta=0 initially.
+        # Combined with (1 + gamma) in forward, this ensures the block acts as 
+        # an IDENTITY transform at start, allowing gradients to flow unimpeded.
+        nn.init.zeros_(self.mlp[-1].weight)
+        nn.init.zeros_(self.mlp[-1].bias)
+
     def forward(self, h, e):
         # h: (B, C, D, H, W), e: (B, label_dim)
         gamma, beta = self.mlp(e).chunk(2, dim=-1)   # (B, C), (B, C)
-        gamma = gamma[..., None, None, None]         # (B, C, 1, 1, 1)
-        beta  = beta[...,  None, None, None]
-        return gamma * h + beta
+        
+        # Reshape for broadcasting
+        ndims = h.ndim - 2 # 3 for 3D, 2 for 2D
+        for _ in range(ndims):
+            gamma = gamma.unsqueeze(-1)
+            beta = beta.unsqueeze(-1)
+            
+        # Refined formula: (1 + gamma) * h + beta
+        return (1.0 + gamma) * h + beta

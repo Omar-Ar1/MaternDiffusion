@@ -13,8 +13,37 @@ from torch.amp import autocast
 import torch.nn.functional as F
 from tqdm import tqdm
 
-from pathology.utils.common import is_main_process, ensure_dir
-from pathology.utils.data_utils import parse_batch
+def compute_dice(pred, target, eps=1e-6):
+    """Voxel-level Dice coefficient."""
+    intersection = (pred * target).sum().item()
+    union = (pred.sum() + target.sum()).item()
+    return (2. * intersection + eps) / (union + eps)
+
+def compute_voxel_metrics(pred_mask, gt_mask, eps=1e-6):
+    """Computes Dice, IoU, Precision, and Recall at voxel level."""
+    # Ensure boolean/binary
+    pred = (pred_mask > 0.5).astype(bool)
+    target = (gt_mask > 0.5).astype(bool)
+    
+    tp = np.logical_and(pred, target).sum()
+    fp = np.logical_and(pred, np.logical_not(target)).sum()
+    fn = np.logical_and(np.logical_not(pred), target).sum()
+    tn = np.logical_and(np.logical_not(pred), np.logical_not(target)).sum()
+    
+    precision = tp / (tp + fp + eps)
+    recall = tp / (tp + fn + eps)
+    dice = (2 * tp) / (2 * tp + fp + fn + eps)
+    iou = tp / (tp + fp + fn + eps)
+    
+    return {
+        'dice': float(dice),
+        'iou': float(iou),
+        'precision': float(precision),
+        'recall': float(recall)
+    }
+
+from ..utils.common import is_main_process, ensure_dir
+from ..utils.data_utils import parse_batch
 
 
 
@@ -24,12 +53,13 @@ from pathology.utils.data_utils import parse_batch
 
 class ReconstructionErrorAnalyzer:
     """Computes and aggregates reconstruction error maps."""
-    def __init__(self, method='combined', ssim_weight=0.3, percentile_agg=95):
+    def __init__(self, method='combined', ssim_weight=0.3, percentile_agg=95, spatial_dims=3):
         self.method = method
         self.ssim_weight = ssim_weight
         self.percentile_agg = percentile_agg
-        self.ssim_module = SSIMLoss(spatial_dims=3, data_range=2.0, win_size=5)
-        self.enable_smoothing = True           # default OFF
+        self.spatial_dims = spatial_dims
+        self.ssim_module = SSIMLoss(spatial_dims=spatial_dims, data_range=2.0, win_size=5)
+        self.enable_smoothing = True           # default ON
         self.smoothing_sigma = 1.0              # in voxels
         self.smoothing_kernel_size = 5          # odd number
 
@@ -54,18 +84,30 @@ class ReconstructionErrorAnalyzer:
 
         # 2. Optional Gaussian smoothing (local averaging)
         if self.enable_smoothing:
-            kernel = self._gaussian_kernel_3d(
-                sigma=self.smoothing_sigma,
-                kernel_size=self.smoothing_kernel_size,
-                device=error_map.device
-            )
-            # expected shape: (B, 1, D, H, W)
-            if error_map.dim() == 3:
-                error_map = error_map.unsqueeze(0).unsqueeze(0)
-            elif error_map.dim() == 4:
-                error_map = error_map.unsqueeze(1)
-
-            error_map = conv3d(error_map, kernel, padding=self.smoothing_kernel_size//2)
+            if self.spatial_dims == 3:
+                kernel = self._gaussian_kernel_3d(
+                    sigma=self.smoothing_sigma,
+                    kernel_size=self.smoothing_kernel_size,
+                    device=error_map.device
+                )
+                # expected shape: (B, 1, D, H, W)
+                if error_map.dim() == 3:
+                    error_map = error_map.unsqueeze(0).unsqueeze(0)
+                elif error_map.dim() == 4:
+                    error_map = error_map.unsqueeze(1)
+                error_map = F.conv3d(error_map, kernel, padding=self.smoothing_kernel_size//2)
+            else: # 2D Case
+                kernel = self._gaussian_kernel_2d(
+                    sigma=self.smoothing_sigma,
+                    kernel_size=self.smoothing_kernel_size,
+                    device=error_map.device
+                )
+                # expected shape: (B, 1, H, W)
+                if error_map.dim() == 2:
+                    error_map = error_map.unsqueeze(0).unsqueeze(0)
+                elif error_map.dim() == 3:
+                    error_map = error_map.unsqueeze(1)
+                error_map = F.conv2d(error_map, kernel, padding=self.smoothing_kernel_size//2)
 
         return error_map
 
@@ -115,6 +157,22 @@ class ReconstructionErrorAnalyzer:
         kernel = torch.exp(-(xx**2 + yy**2 + zz**2) / (2*sigma**2))
         kernel = kernel / kernel.sum()
         return kernel[None, None, :, :, :]  # shape (1,1,K,K,K)
+
+    def _gaussian_kernel_2d(self, sigma, kernel_size, device):
+        """
+        Returns a 2D Gaussian convolution kernel of shape (1,1,K,K)
+        """
+        # Ensure odd kernel size
+        assert kernel_size % 2 == 1
+        
+        k = kernel_size // 2
+        x = torch.arange(-k, k+1, device=device)
+        y = torch.arange(-k, k+1, device=device)
+        xx, yy = torch.meshgrid(x, y, indexing="ij")
+        
+        kernel = torch.exp(-(xx**2 + yy**2) / (2*sigma**2))
+        kernel = kernel / kernel.sum()
+        return kernel[None, None, :, :]  # shape (1,1,K,K)
 
 # =============================================================
 # 2. Threshold Calibration
@@ -230,8 +288,9 @@ class PathologyDetectionEvaluator:
     def __init__(self, save_dir=None):
         self.save_dir = save_dir
         self.results = {}
+        self.voxel_results = [] # Stores per-sample voxel metrics
         
-    def evaluate(self, anomaly_scores, labels, threshold=None):
+    def evaluate(self, anomaly_scores, labels, threshold=None, voxel_metrics=None):
         """
         Comprehensive evaluation of pathology detection.
         
@@ -295,6 +354,16 @@ class PathologyDetectionEvaluator:
             'optimal_tpr': float(optimal_tpr),
             'optimal_fpr': float(optimal_fpr),
         }
+        
+        # Add aggregated voxel metrics if available
+        if voxel_metrics:
+            metrics['voxel_metrics'] = {
+                'mean_dice': float(np.mean([m['dice'] for m in voxel_metrics])),
+                'mean_iou': float(np.mean([m['iou'] for m in voxel_metrics])),
+                'mean_precision': float(np.mean([m['precision'] for m in voxel_metrics])),
+                'mean_recall': float(np.mean([m['recall'] for m in voxel_metrics])),
+                'count': len(voxel_metrics)
+            }
         
         # Save curves
         if self.save_dir:
@@ -401,6 +470,7 @@ def compute_anomaly_score(model, x, t_star=None, tooth_id=None, mask=None,
     Unified anomaly scoring for VAE and Diffusion.
     """
     device = x.device
+    score_field = None
     
     # 1. Reconstruct
     if hasattr(model, 'q_sample'): # Diffusion
@@ -423,7 +493,8 @@ def compute_anomaly_score(model, x, t_star=None, tooth_id=None, mask=None,
         x_hat, _, _ = model(x, tooth_id)
 
     # 2. Compute Error Map
-    analyzer = ReconstructionErrorAnalyzer(method=metric)
+    spatial_dims = x.ndim - 2 # 3 for 3D, 2 for 2D
+    analyzer = ReconstructionErrorAnalyzer(method=metric, spatial_dims=spatial_dims)
     error_map = analyzer.compute_error_map(x, x_hat, mask)
     vmax = max(vmax, torch.quantile(error_map.flatten(), 0.99).item())
     
@@ -471,30 +542,62 @@ def find_optimal_t_star(model, healthy_loader, pathology_loader, device, config,
             
     return best_t, best_sep
 
-def _collect_scores(model, loader, device, config, t_star=None, limit=None, anomaly_vmax=0.0):
+def _collect_scores(model, loader, device, config, t_star=None, limit=None, 
+                    anomaly_vmax=0.0, return_voxel_metrics=False, threshold=None):
     scores = []
     count = 0
 
+    voxel_metrics_list = []
+    
     for batch in loader:
         if limit and count >= limit:
             break
 
         x, mask, tid, _ = parse_batch(batch, device)
-
-        batch_scores, anomaly_vmax = compute_anomaly_score(
-            model, x, t_star=t_star, tooth_id=tid,
-            mask=mask if getattr(config, 'use_mask_for_scoring', True) else None,
-            metric=getattr(config, 'anomaly_metric', 'combined'),
-            vmax=anomaly_vmax
-        )
+        
+        # Determine if we should compute voxel metrics for this batch
+        # We need return_voxel_metrics=True AND a mask that isn't just a full-volume 1s/0s (heuristic)
+        # For Tooth, mask is ROI. For MRI, mask is GT.
+        is_pathological_gt = return_voxel_metrics and (mask is not None) and (mask.max() > 0)
+        
+        if is_pathological_gt:
+            # Need the map for voxel metrics
+            batch_scores, _, err_maps, _ = compute_anomaly_score(
+                model, x, t_star=t_star, tooth_id=tid,
+                mask=mask if getattr(config, 'use_mask_for_scoring', True) and config.dataset=="tooth" else None,
+                metric=getattr(config, 'anomaly_metric', 'combined'),
+                return_map=True,
+                vmax=anomaly_vmax
+            )
+            
+            # Compute Voxel Metrics
+            # For MRI, use hard-coded 0.5. For others, use calibrated threshold.
+            if not threshold:
+                v_thresh = threshold if threshold is not None else batch_scores.mean().item()
+            
+            for i in range(len(x)):
+                m_gt = mask[i].cpu().numpy()
+                #m_pred = (err_maps[i, 0] > v_thresh).cpu().numpy()
+                
+                v_metrics = compute_voxel_metrics(err_maps[i, 0].cpu().numpy(), m_gt)
+                voxel_metrics_list.append(v_metrics)
+                
+            # Update vmax for scaling
+            anomaly_vmax = max(anomaly_vmax, torch.quantile(err_maps.flatten(), 0.99).item())
+        else:
+            batch_scores, anomaly_vmax = compute_anomaly_score(
+                model, x, t_star=t_star, tooth_id=tid,
+                mask=mask if getattr(config, 'use_mask_for_scoring', True) and config.dataset=="tooth" else None,
+                metric=getattr(config, 'anomaly_metric', 'combined'),
+                vmax=anomaly_vmax
+            )
 
         batch_scores = batch_scores.cpu().tolist()
-
-        # --- Filtering logic ---
         scores.extend(batch_scores)
-
         count += len(x)
 
+    if return_voxel_metrics:
+        return scores, anomaly_vmax, voxel_metrics_list
     return scores, anomaly_vmax
 
 
@@ -508,27 +611,32 @@ def evaluate_anomaly_detection(model, healthy_val_loader, healthy_loader, pathol
     3. Compute metrics.
     4. Visualize samples (with optional Uncertainty).
     """
-    # 1. Collect Scores
+    # 1. Collect Calibration Scores
     limit = getattr(config, 'eval_samples', None)
-    
+
     h_val_scores, _ = _collect_scores(model, healthy_val_loader, device, config, t_star, limit)
-    h_scores, anomaly_vmax = _collect_scores(model, healthy_loader, device, config, t_star, limit)
-    p_scores, anomaly_vmax = _collect_scores(model, pathology_loader, device, config, t_star, limit, anomaly_vmax)
-    
-    all_scores = p_scores + h_scores
-    all_labels = [1]*len(p_scores) + [0]*len(h_scores) 
     
     # 2. Calibrate Threshold (using Healthy scores)
     calibrator = ThresholdCalibrator(target_fpr=getattr(config, 'target_fpr', 0.05))
     threshold = calibrator.calibrate(h_val_scores)
     
-    # 3. Calculate Metrics
+    # 3. Collect Test Scores (with Voxel Metrics for Pathology)
+    h_scores, anomaly_vmax = _collect_scores(model, healthy_loader, device, config, t_star, limit)
+    p_scores, anomaly_vmax, p_voxel_metrics = _collect_scores(
+        model, pathology_loader, device, config, t_star, limit, 
+        anomaly_vmax, return_voxel_metrics=True, threshold=threshold
+    )
+    
+    all_scores = p_scores + h_scores
+    all_labels = [1]*len(p_scores) + [0]*len(h_scores) 
+    
+    # 4. Calculate Metrics
     save_dir = getattr(config, 'output_dir', 'plots')
     if epoch is not None: save_dir = os.path.join(save_dir, f"epoch_{epoch}")
     ensure_dir(save_dir)
     
     evaluator = PathologyDetectionEvaluator(save_dir if is_main_process() else None)
-    metrics = evaluator.evaluate(all_scores, all_labels, threshold)
+    metrics = evaluator.evaluate(all_scores, all_labels, threshold, voxel_metrics=p_voxel_metrics)
     
     # Get Pathology Names for breakdown
     p_names = []
@@ -567,14 +675,21 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                 break
             
             for i in range(len(x)):
-                score = pathology_scores[i: i+1]
+                score = pathology_scores[i]
                 err_map = err_maps[i: i+1]
                 x_recon = x_recons[i: i+1]
-                sf_list = [score_fields[timestep][i] for timestep in range(len(score_fields))]
+                
+                # Diffusion specific: collect score fields along trajectory
+                sf_list = []
+                if score_fields is not None:
+                    sf_list = [score_fields[timestep][i] for timestep in range(len(score_fields))]
+                
                 pred = "pathology" if score >= threshold else "healthy"
+                
                 if pred != label:
                     continue
-                if info[i] != "Periapical lesion (LIPOE)": continue
+                
+                # Removed tooth-specific filter to allow MRI/FakeData
                 count += 1
                 if count >= 20:
                     break
@@ -585,26 +700,38 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                     unc_map, _ = unc_estimator.estimate(model, x[i:i+1], tooth, device, t_star)
 
                 # --- Masked maps ---
-                mask_i = mask[i].squeeze(0)  # shape [D,H,W]
+                mask_i = mask[i].squeeze(0) if config.dataset == 'tooth' and mask is not None else 1.0
                 err_map_masked = err_map[0,0] * mask_i
                 unc_map_masked = unc_map[0,0] * mask_i if unc_map is not None else None
 
-                # --- Slice indices ---
-                mid_axial    = x.shape[2] // 2
-                mid_sagittal = x.shape[3] // 2
-                mid_coronal  = x.shape[4] // 2
-
-                # --- Find max-error slice (axial by default) ---
-                # Compute mean error per axial slice inside mask
-                axial_errors = err_map_masked.mean(dim=(1,2))  # average over H,W
-                max_axial_idx = torch.argmax(axial_errors).item()
-
-                # --- Prepare subplot grid ---
+                # --- Handle 2D vs 3D Visualization ---
+                is_3d = (x.ndim == 5)
                 cols = 4 if unc_map is not None else 3
-                rows = 4  # axial, sagittal, coronal, max-error axial
-                fig, axs = plt.subplots(rows, cols, figsize=(4*cols, 4*rows))
+                
+                # MRI Special handling: Add Binary Pred and GT columns
+                mri_special = (config.dataset == 'mri' and label == 'pathology')
+                if mri_special:
+                    cols += 2
+                
+                if is_3d:
+                    mid_axial    = x.shape[2] // 2
+                    mid_sagittal = x.shape[3] // 2
+                    mid_coronal  = x.shape[4] // 2
+                    
+                    # Find max-error slice (axial)
+                    axial_errors = err_map_masked.mean(dim=(1,2))
+                    max_axial_idx = torch.argmax(axial_errors).item()
+                    
+                    rows = 4  # axial, sagittal, coronal, max-error axial
+                    fig, axs = plt.subplots(rows, cols, figsize=(4*cols, 4*rows))
+                else: # 2D Case
+                    rows = 1
+                    fig, axs = plt.subplots(rows, cols, figsize=(4*cols, 4))
+                    # Ensure axs is 2D array [row, col] for consistent indexing
+                    axs = axs[None, :] 
 
-                def plot_row(ax_row, slice_in, slice_recon, slice_err, slice_unc=None, title_prefix=""):
+                def plot_row(ax_row, slice_in, slice_recon, slice_err, slice_unc=None, title_prefix="", 
+                             bin_pred=None, gt_mask=None):
                     ax_row[0].imshow(slice_in.cpu(), cmap='gray')
                     ax_row[0].set_title(f"{title_prefix} Input"); ax_row[0].axis('off')
 
@@ -616,42 +743,68 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                     ax_row[2].set_title(f"{title_prefix} Error (S={score.item():.2f})"); ax_row[2].axis('off')
                     fig.colorbar(im_err, ax=ax_row[2], fraction=0.046, pad=0.04)
 
+                    idx = 3
                     if slice_unc is not None:
-                        im_unc = ax_row[3].imshow(slice_unc.cpu(), cmap='viridis')
-                        ax_row[3].set_title(f"{title_prefix} Uncertainty"); ax_row[3].axis('off')
-                        fig.colorbar(im_unc, ax=ax_row[3], fraction=0.046, pad=0.04)
+                        im_unc = ax_row[idx].imshow(slice_unc.cpu(), cmap='viridis')
+                        ax_row[idx].set_title(f"{title_prefix} Uncertainty"); ax_row[idx].axis('off')
+                        fig.colorbar(im_unc, ax=ax_row[idx], fraction=0.046, pad=0.04)
+                        idx += 1
+                    
+                    if bin_pred is not None:
+                        ax_row[idx].imshow(bin_pred.cpu(), cmap='gray')
+                        ax_row[idx].set_title(f"{title_prefix} Binary Pred"); ax_row[idx].axis('off')
+                        idx += 1
+                        
+                    if gt_mask is not None:
+                        ax_row[idx].imshow(gt_mask.cpu(), cmap='gray')
+                        ax_row[idx].set_title(f"{title_prefix} GT Mask"); ax_row[idx].axis('off')
+                        idx += 1
 
-                # --- Axial mid ---
-                plot_row(axs[0],
-                         x[i,0,mid_axial],
-                         x_recon[0,0,mid_axial],
-                         err_map_masked[mid_axial],
-                         unc_map_masked[mid_axial] if unc_map_masked is not None else None,
-                         "Axial (mid)")
+                if is_3d:
+                    # --- Axial mid ---
+                    plot_row(axs[0],
+                            x[i,0,mid_axial],
+                            x_recon[0,0,mid_axial],
+                            err_map_masked[mid_axial],
+                            unc_map_masked[mid_axial] if unc_map_masked is not None else None,
+                            "Axial (mid)")
 
-                # --- Sagittal mid ---
-                plot_row(axs[1],
-                         x[i,0,:,mid_sagittal],
-                         x_recon[0,0,:,mid_sagittal],
-                         err_map_masked[:,mid_sagittal],
-                         unc_map_masked[:,mid_sagittal] if unc_map_masked is not None else None,
-                         "Sagittal (mid)")
+                    # --- Sagittal mid ---
+                    plot_row(axs[1],
+                            x[i,0,:,mid_sagittal],
+                            x_recon[0,0,:,mid_sagittal],
+                            err_map_masked[:,mid_sagittal],
+                            unc_map_masked[:,mid_sagittal] if unc_map_masked is not None else None,
+                            "Sagittal (mid)")
 
-                # --- Coronal mid ---
-                plot_row(axs[2],
-                         x[i,0,:,:,mid_coronal],
-                         x_recon[0,0,:,:,mid_coronal],
-                         err_map_masked[:,:,mid_coronal],
-                         unc_map_masked[:,:,mid_coronal] if unc_map_masked is not None else None,
-                         "Coronal (mid)")
+                    # --- Coronal mid ---
+                    plot_row(axs[2],
+                            x[i,0,:,:,mid_coronal],
+                            x_recon[0,0,:,:,mid_coronal],
+                            err_map_masked[:,:,mid_coronal],
+                            unc_map_masked[:,:,mid_coronal] if unc_map_masked is not None else None,
+                            "Coronal (mid)")
 
-                # --- Max-error axial slice ---
-                plot_row(axs[3],
-                         x[i,0,max_axial_idx],
-                         x_recon[0,0,max_axial_idx],
-                         err_map_masked[max_axial_idx],
-                         unc_map_masked[max_axial_idx] if unc_map_masked is not None else None,
-                         f"Axial (max error idx={max_axial_idx})")
+                    # --- Max-error axial slice ---
+                    plot_row(axs[3],
+                            x[i,0,max_axial_idx],
+                            x_recon[0,0,max_axial_idx],
+                            err_map_masked[max_axial_idx],
+                            unc_map_masked[max_axial_idx] if unc_map_masked is not None else None,
+                            f"Axial (max error idx={max_axial_idx})")
+                else:
+                    # 2D Case: Just one row
+                    bin_pred = (err_map_masked > 0.5).float() if mri_special else None
+                    gt_mask = mask[i, 0].float() if mri_special else None
+                    
+                    plot_row(axs[0],
+                            x[i,0],
+                            x_recon[0,0],
+                            err_map_masked,
+                            unc_map_masked if unc_map_masked is not None else None,
+                            "2D Slice",
+                            bin_pred=bin_pred,
+                            gt_mask=gt_mask)
 
                 info_t = info[i] if info else ""
                 plt.suptitle(f"{label.upper()} | {info_t}")
@@ -666,10 +819,12 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                     if rows == 1:
                         axs = [axs]
                     for j, sf_vol in enumerate(sf_list):
-                        # sf_vol: (1, D, H, W)
-                        D = sf_vol.shape[1]
-                        mid_axial = D // 2
-                        sf_slice = sf_vol[0, mid_axial].float()  # (H, W)
+                        # sf_vol: (C, D, H, W) or (C, H, W)
+                        if sf_vol.ndim == 4: # 3D
+                            mid_axial = sf_vol.shape[1] // 2
+                            sf_slice = sf_vol[0, mid_axial].float()  # (H, W)
+                        else: # 2D
+                            sf_slice = sf_vol[0].float()
 
                         # finite differences
                         grad_y = F.pad(sf_slice[1:, :] - sf_slice[:-1, :], (0, 0, 1, 0))

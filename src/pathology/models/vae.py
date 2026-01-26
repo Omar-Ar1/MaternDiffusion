@@ -160,20 +160,26 @@ class VAE3D(nn.Module):
 
 
 class ResBlock3D(nn.Module):
-    def __init__(self, c, c_out=None, groups=8, dropout=0.0):
+    def __init__(self, c, c_out=None, groups=32, dropout=0.0):
         super().__init__()
         c_out = c if c_out is None else c_out
 
         self.proj = nn.Identity() if c_out == c else nn.Conv3d(c, c_out, 1)
         self.block = nn.Sequential(
-            nn.GroupNorm(groups, c),
+            nn.GroupNorm(min(groups, c), c),
             nn.SiLU(),
             nn.Conv3d(c, c_out, 3, padding=1, bias=False),
-            nn.GroupNorm(groups, c_out),
+            # ZERO INIT ON THE LAST NORM OF THE BLOCK
+            nn.GroupNorm(min(groups, c_out), c_out),
             nn.SiLU(),
             nn.Dropout3d(p=dropout),
             nn.Conv3d(c_out, c_out, 3, padding=1, bias=False),
         )
+        
+        # --- ZERO INIT RESIDUAL TRICK ---
+        # Initialize the second GroupNorm weights to 0 so the block starts as identity
+        nn.init.zeros_(self.block[3].weight)
+        nn.init.zeros_(self.block[3].bias)
     def forward(self, x):
         return self.proj(x) + self.block(x)
 
@@ -203,4 +209,3 @@ class Up3D(nn.Module):
         x = self.conv_in(x)
         x = self.block(x)
         return x
-

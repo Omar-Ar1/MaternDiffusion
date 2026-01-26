@@ -4,7 +4,7 @@ from pytorch_lightning.utilities import rank_zero_only
 
 # Import your utility functions. 
 # Ensure these are available in src/pathology/utils/anomaly.py
-from pathology.utils.anomaly import find_optimal_t_star, evaluate_anomaly_detection
+from ..utils.anomaly import find_optimal_t_star, evaluate_anomaly_detection
 
 class AnomalyEvaluationCallback(pl.Callback):
     """
