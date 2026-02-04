@@ -8,7 +8,7 @@ import numpy as np
 import argparse
 
 from .common import *
-from ..utils import MaternNoise #AsyncSimplexNoise
+from ..utils import MaternNoise #, AsyncSimplexNoise
 
 
 # =============================================================
@@ -137,7 +137,7 @@ class GaussianDiffusion(nn.Module):
             out = out.unsqueeze(-1)
         return out
     
-    def _get_noise(self, x0: torch.Tensor) -> torch.Tensor:
+    def _get_noise(self, x0: torch.Tensor, **kwargs) -> torch.Tensor:
         """
         Get noise matching x0 shape.
         
@@ -155,25 +155,42 @@ class GaussianDiffusion(nn.Module):
             
             # Get noise from generator (B, D, H, W)
             noise_scale = self.noise_args.get('noise_scale', 1.0)
-            noise = self.noise_generator.sample(B, scale_factor=noise_scale)
+            
+            # --- HYPER-MODEL: Stochastic Noise Sampling ---
+            rho = kwargs.get('rho', None)
+            nu = kwargs.get('nu', None)
+            
+            if "simplex" in self.noise_type:
+                noise = self.noise_generator.sample(
+                    batch_size=B,
+                )
+            else:
+                noise = self.noise_generator.sample(
+                    batch_size=B, 
+                    scale_factor=noise_scale,
+                    length_scale=rho,
+                    smoothness=nu
+                )
             
             # Add channel dimension if needed
             if C > 1:
-                # For multi-channel, repeat or generate independently
-                noise = noise.unsqueeze(1).expand(-1, C, -1, -1, -1)
+                if len(x0.shape) == 5:
+                    noise = noise.unsqueeze(1).expand(-1, C, -1, -1, -1)
+                else:
+                    noise = noise.unsqueeze(1).expand(-1, C, -1, -1)
             else:
                 noise = noise.unsqueeze(1)
             
             return noise
     
-    def q_sample(self, x0: torch.Tensor, t: torch.Tensor, noise: Optional[torch.Tensor] = None):
+    def q_sample(self, x0: torch.Tensor, t: torch.Tensor, noise: Optional[torch.Tensor] = None, **kwargs):
         """
         Forward diffusion: add noise to x0.
         
         MODIFIED: Use efficient noise generation.
         """
         if noise is None:
-            noise = self._get_noise(x0)
+            noise = self._get_noise(x0, **kwargs)
         
         sqrt_alpha_bar = self._extract(self.sqrt_alphas_cumprod, t, x0.shape)
         sqrt_one_minus_alpha_bar = self._extract(self.sqrt_one_minus_alphas_cumprod, t, x0.shape)
@@ -198,9 +215,9 @@ class GaussianDiffusion(nn.Module):
         sqrt_one_minus_alpha_bar = self._extract(self.sqrt_one_minus_alphas_cumprod, t, x_t.shape)
         return (x_t - sqrt_one_minus_alpha_bar * eps) / sqrt_alpha_bar
     
-    def p_mean_variance(self, x_t, t, tooth_id=None, clip_denoised=True):
+    def p_mean_variance(self, x_t, t, tooth_id=None, clip_denoised=True, **kwargs):
         """Compute mean and variance for reverse process."""
-        eps_pred = self.model(x_t, t, tooth_id)
+        eps_pred = self.model(x_t, t, tooth_id, **kwargs)
         x0_pred = self.predict_x0_from_eps(x_t, t, eps_pred)
         
         if clip_denoised:
@@ -223,39 +240,61 @@ class GaussianDiffusion(nn.Module):
         return model_mean, posterior_var, x0_pred
     
     @torch.no_grad()
-    def p_sample(self, x_t, tooth_id, t):
+    def p_sample(self, x_t, tooth_id, t, **kwargs):
         """Single reverse diffusion step."""
-        model_mean, model_var, _ = self.p_mean_variance(x_t, t, tooth_id, clip_denoised=True)
+        model_mean, model_var, _ = self.p_mean_variance(x_t, t, tooth_id, clip_denoised=True, **kwargs)
         
         # Use same noise type for sampling
-        noise = self._get_noise(x_t)
+        noise = self._get_noise(x_t, **kwargs)
         
         # No noise when t == 0
         nonzero_mask = ((t != 0).float().view(-1, *([1] * (len(x_t.shape) - 1))))
         
         return model_mean + nonzero_mask * torch.sqrt(model_var) * noise
-    
+
+    def get_amplitude_spectrum(self, **kwargs):
+        """Returns the amplitude spectrum A(k) used for whitening."""
+        if self.noise_type != 'matern':
+            return None
+        
+        rho = kwargs.get('rho', None)
+        nu = kwargs.get('nu', None)
+        
+        if rho is not None or nu is not None:
+            # Convert length_scale to list if provided
+            if rho is not None:
+                if isinstance(rho, (list, tuple)):
+                    rho_list = list(rho) if len(rho) == self.noise_generator.dim else [rho[0]] * self.noise_generator.dim
+                else:
+                    rho_list = [rho] * self.noise_generator.dim
+            else:
+                rho_list = self.noise_generator.rho
+            
+            return self.noise_generator._build_amplitude_spectrum(rho=rho_list, smoothness=nu)
+        else:
+            return self.noise_generator.amplitude_spectrum
+     
     @torch.no_grad()
-    def sample(self, shape, device, tooth_id=None, x_t=None, start_t=None):
+    def sample(self, shape, device, tooth_id=None, x_t=None, start_t=None, **kwargs):
         """Full sampling from noise or partial denoising."""
         if x_t is None:
             # Generate initial noise
-            x_t = self._get_noise(torch.zeros(shape, device=device))
+            x_t = self._get_noise(torch.zeros(shape, device=device), **kwargs)
         
         if start_t is None:
             start_t = self.timesteps - 1
         
         for i in reversed(range(0, start_t + 1)):
             t = torch.full((shape[0],), i, device=device, dtype=torch.long)
-            x_t = self.p_sample(x_t, tooth_id, t)
+            x_t = self.p_sample(x_t, tooth_id, t, **kwargs)
         
         return x_t.clamp(-1.0, 1.0)
 
     @torch.no_grad()
-    def p_sample_trajectory(self, shape, device, tooth_id=None, xt=None, steps=20):
+    def p_sample_trajectory(self, shape, device, tooth_id=None, xt=None, steps=20, **kwargs):
         """Returns reverse trajectory (B, steps, C, D, H, W)"""
         if xt is None:
-            xt = self._get_noise(torch.zeros(shape, device=device))
+            xt = self._get_noise(torch.zeros(shape, device=device), **kwargs)
         
         traj = [xt.unsqueeze(1)]
         indices = np.linspace(0, self.timesteps-1, steps, dtype=int)[::-1]
@@ -275,13 +314,13 @@ class GaussianDiffusion(nn.Module):
     
     @torch.no_grad()
     def ddim_sample_trajectory(self, shape, device, x_t=None, tooth_id=None, start_t=None, 
-                                ddim_steps=50, eta=0.00):
+                                ddim_steps=20, eta=0.00, **kwargs):
         """Returns reverse trajectory using DDIM logic (B, steps, C, D, H, W)"""
         if start_t is None:
             start_t = self.timesteps - 1
         
         if x_t is None:
-            x_t = self._get_noise(torch.zeros(shape, device=device))
+            x_t = self._get_noise(torch.zeros(shape, device=device), **kwargs)
         
         # Create timestep schedule
         c = start_t // ddim_steps
@@ -313,7 +352,7 @@ class GaussianDiffusion(nn.Module):
             )
             
             if t_prev > 0:
-                noise = self._get_noise(x_t)
+                noise = self._get_noise(x_t, **kwargs)
             else:
                 noise = 0
             
@@ -324,13 +363,13 @@ class GaussianDiffusion(nn.Module):
     
     @torch.no_grad()
     def ddim_sample(self, shape, device, x_t=None, tooth_id=None, start_t=None, 
-                    ddim_steps=50, eta=0.00, score_field=False):
+                    ddim_steps=50, eta=0.00, score_field=False, **kwargs):
         """DDIM sampling for faster generation."""
         if start_t is None:
             start_t = self.timesteps - 1
         
         if x_t is None:
-            x_t = self._get_noise(torch.zeros(shape, device=device))
+            x_t = self._get_noise(torch.zeros(shape, device=device), **kwargs)
         
         # Create timestep schedule
         c = start_t // ddim_steps
@@ -365,7 +404,7 @@ class GaussianDiffusion(nn.Module):
             )
             
             if t_prev > 0:
-                noise = self._get_noise(x_t)
+                noise = self._get_noise(x_t, **kwargs)
             else:
                 noise = 0
             
@@ -380,6 +419,9 @@ class GaussianDiffusion(nn.Module):
         """Clean up resources (e.g., async threads)."""
         if hasattr(self.noise_generator, 'stop'):
             self.noise_generator.stop()
+
+
+
 
 # =============================================================
 # 3D U-Net Denoising Network
@@ -397,6 +439,8 @@ class UNet3D_Eps(nn.Module):
             nn.Linear(time_dim * 4, time_dim)
         )
         self.label_emb = FactorEmbConcat(d_out=time_dim)
+        # Hyper-Model: Noise parameter embedding
+        self.matern_emb = MaternParameterEmbedding(cond_dim=time_dim)
         
         channels = [base * m for m in ch_mult]
         
@@ -436,20 +480,40 @@ class UNet3D_Eps(nn.Module):
             nn.SiLU(),
             nn.Conv3d(channels[0], in_ch, 3, padding=1)
         )
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        """Handle missing matern_emb keys for backward compatibility."""
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                     missing_keys, unexpected_keys, error_msgs)
+        
+        matern_prefix = prefix + 'matern_emb.'
+        if not any(k.startswith(matern_prefix) for k in state_dict.keys()):
+            # If we are loading an old checkpoint, it won't have matern_emb
+            # Remove those from missing_keys to allow strict=True loading
+            for i in range(len(missing_keys) - 1, -1, -1):
+                if missing_keys[i].startswith(matern_prefix):
+                    missing_keys.pop(i)
 
-    def get_conditioning(self, t: torch.Tensor, tooth_id: Optional[torch.Tensor]):
-        """Combine time and optional tooth ID embeddings."""
+
+    def get_conditioning(self, t: torch.Tensor, tooth_id: Optional[torch.Tensor], 
+                         rho: Optional[torch.Tensor] = None, nu: Optional[torch.Tensor] = None):
+        """Combine time, optional tooth ID, and optional Matern parameter embeddings."""
         te = sinusoidal_time_embedding(t, self.time_dim)
         te = self.time_mlp(te)
         
+        cond = te
         if tooth_id is not None:
             type_id, jaw_id, side_id, idx_id = fdi_to_factors(tooth_id)
-            le = self.label_emb(type_id, jaw_id, side_id, idx_id)
-            return te + le
-        return te
+            cond = cond + self.label_emb(type_id, jaw_id, side_id, idx_id)
+            
+        if rho is not None and nu is not None:
+            cond = cond + self.matern_emb(rho, nu)
+            
+        return cond
 
-    def forward(self, x, t: torch.Tensor, tooth_id: Optional[torch.Tensor] = None):
-        cond = self.get_conditioning(t, tooth_id)
+    def forward(self, x, t: torch.Tensor, tooth_id: Optional[torch.Tensor] = None,
+                rho: Optional[torch.Tensor] = None, nu: Optional[torch.Tensor] = None):
+        cond = self.get_conditioning(t, tooth_id, rho, nu)
         # Encoder
         h0 = self.in_conv(x)
         h1 = h0
@@ -538,7 +602,6 @@ class ResBlock3D(nn.Module):
         return h + self.skip(x)
     
 
-
 # =============================================================
 # 2D U-Net Denoising Network
 # =============================================================
@@ -554,6 +617,8 @@ class UNet2D_Eps(nn.Module):
             nn.SiLU(),
             nn.Linear(time_dim * 4, time_dim)
         )
+        # Hyper-Model: Noise parameter embedding
+        #self.matern_emb = MaternParameterEmbedding(cond_dim=time_dim)
         
         channels = [base * m for m in ch_mult]
         
@@ -594,15 +659,35 @@ class UNet2D_Eps(nn.Module):
             nn.SiLU(),
             nn.Conv2d(channels[0], in_ch, 3, padding=1)
         )
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        """Handle missing matern_emb keys for backward compatibility."""
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                     missing_keys, unexpected_keys, error_msgs)
+        
+        matern_prefix = prefix + 'matern_emb.'
+        if not any(k.startswith(matern_prefix) for k in state_dict.keys()):
+            # If we are loading an old checkpoint, it won't have matern_emb
+            # Remove those from missing_keys to allow strict=True loading
+            for i in range(len(missing_keys) - 1, -1, -1):
+                if missing_keys[i].startswith(matern_prefix):
+                    missing_keys.pop(i)
 
-    def get_conditioning(self, t: torch.Tensor):
-        """Combine time and optional tooth ID embeddings."""
+
+    def get_conditioning(self, t: torch.Tensor, rho: Optional[torch.Tensor] = None, nu: Optional[torch.Tensor] = None):
+        """Combine time and optional Matern parameter embeddings."""
         te = sinusoidal_time_embedding(t, self.time_dim)
         te = self.time_mlp(te)
-        return te
+        
+        cond = te
+        #if rho is not None and nu is not None:
+        #    cond = cond + self.matern_emb(rho, nu)
+            
+        return cond
 
-    def forward(self, x, t: torch.Tensor, tooth_id: Optional[torch.Tensor] = None):
-        cond = self.get_conditioning(t)
+    def forward(self, x, t: torch.Tensor, tooth_id: Optional[torch.Tensor] = None,
+                rho: Optional[torch.Tensor] = None, nu: Optional[torch.Tensor] = None):
+        cond = self.get_conditioning(t, rho, nu)
         # Encoder
         h0 = self.in_conv(x)
         h1 = h0

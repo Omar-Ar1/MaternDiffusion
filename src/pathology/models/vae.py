@@ -117,7 +117,7 @@ class VAE3D(nn.Module):
         h = self.film0(self.up0(h), e)   # 8B
         h = self.film1(self.up1(h), e)   # 4B
         h = self.film2(self.up2(h), e)   # 2B
-        h, entropy_map = self.attention_up2(h, return_entropy=True)
+        h, entropy_map = self.attention_up2(h)
         #h = self.film3(self.up3(h), e)   # B
         h = self.film3(self.up3(h), e)
         x_hat = self.dec_out(h)
@@ -206,6 +206,177 @@ class Up3D(nn.Module):
     def forward(self, x):
         # 8³→16³→32³→64³ (trilinear is best for 3D, avoids checkerboards)
         x = F.interpolate(x, scale_factor=2, mode='trilinear', align_corners=False)
+        x = self.conv_in(x)
+        x = self.block(x)
+        return x
+
+# ---------------------------
+# VAE2D Model (Unconditional)
+# ---------------------------
+class VAE2D(nn.Module):
+    """
+    2D VAE with SPATIAL latent representation.
+    Unconditional version for Brain MRI (no labels required).
+    
+    Structure:
+    - Input (B, C, H, W) -> Encoder -> Spatial Latent (B, Z, H', W') -> Decoder -> Output
+    """
+    def __init__(self, z_dim=128, in_channels=1, base=32, 
+                 input_shape=(256, 256)):
+        super().__init__()
+        self.in_channels = in_channels
+        self.z_dim = z_dim
+
+        # ----- Encoder
+        self.enc_head = nn.Sequential(
+            nn.Conv2d(in_channels, base, 3, padding=1, bias=False),
+            ResBlock2D(base, base),
+        )
+        # (Removed FilmHead here)
+        
+        self.down1 = Down2D(base, base*2)    # -> 2B
+        self.down2 = Down2D(base*2, base*4)  # -> 4B
+        self.attention_down3 = FlashAttnBlock2D(base * 4)
+        self.down3 = Down2D(base*4, base*8)  # -> 8B
+        self.enc_tail = ResBlock2D(base*8, base*8) 
+        self.attention_tail = FlashAttnBlock2D(base*8)
+
+        # infer feature shape
+        with torch.no_grad():
+            dummy = torch.zeros(1, in_channels, *input_shape)
+            _, _, _, h = self._enc_forward(dummy)
+        
+        C = h.shape[1]                       # 8B
+        self._feat_shape = h.shape[1:]       # (8B, h/8, w/8)
+        self._latent_spatial_shape = (h.shape[2], h.shape[3])
+
+        # ----- posterior heads
+        self.mu_head     = nn.Conv2d(C, z_dim, kernel_size=1, bias=True)
+        self.logvar_head = nn.Conv2d(C, z_dim, kernel_size=1, bias=True)
+
+        # (Removed id_emb and all FilmHeads)
+
+        # ----- Decoder
+        self.latent_to_features = nn.Conv2d(z_dim, C, kernel_size=1, bias=True)
+        
+        self.up0 = ResBlock2D(C, C)          # 8B
+        self.up1 = Up2D(C, base*4)           # 8B -> 4B
+        self.up2 = Up2D(base*4, base*2)      # 4B -> 2B
+        self.attention_up2 = FlashAttnBlock2D(base*2)
+        self.up3 = Up2D(base*2, base)        # 2B -> B
+        
+        self.dec_out = nn.Sequential(
+            ResBlock2D(base, base),
+            nn.Conv2d(base, in_channels, 3, padding=1, bias=True),
+            nn.Tanh() # Assumes input is normalized to [-1, 1]
+        )
+
+    def _enc_forward(self, x):
+        h1 = self.enc_head(x)             # B
+        h2 = self.down1(h1)               # 2B
+        h3 = self.down2(h2)               # 4B
+        h4 = self.down3(self.attention_down3(h3)) # 8B
+        h4 = self.attention_tail(self.enc_tail(h4))
+        return h1, h2, h3, h4
+
+    def encode(self, x):
+        """
+        Returns spatial latent distributions.
+        mu, logvar: (B, Z, H', W')
+        """
+        _, _, _, h4 = self._enc_forward(x)
+        mu_map = self.mu_head(h4)
+        logvar_map = self.logvar_head(h4)
+        return mu_map, logvar_map
+
+    def reparam(self, mu, logvar):
+        std = (0.5 * logvar).exp()
+        eps = torch.randn_like(std)
+        return mu + std * eps
+
+    def decode(self, z_spatial):
+        """
+        Decode from spatial latent.
+        """
+        # Convert latent to feature channels
+        h = self.latent_to_features(z_spatial)  # (B, 8B, H', W')
+
+        # Decode (No FiLM, just ResBlocks and Upsampling)
+        h = self.up0(h)    # 8B
+        h = self.up1(h)    # 4B
+        h = self.up2(h)    # 2B
+        h = self.attention_up2(h)
+        h = self.up3(h)    # B
+        
+        x_hat = self.dec_out(h)
+        return x_hat
+
+    def kl_divergence(self, mu, logvar):
+        """
+        Standard KL divergence sum
+        """
+        kl = -0.5 * torch.sum(1 + logvar - mu.pow(2) - logvar.exp())
+        return kl
+
+    def forward(self, x, e=None):
+        """
+        Forward pass (No tooth_id needed).
+        x: (B, C, H, W)
+        """
+        mu, logvar = self.encode(x)
+        z = self.reparam(mu, logvar.clamp(-10, 10))
+        x_hat = self.decode(z)
+        return x_hat, mu, logvar
+
+
+
+class ResBlock2D(nn.Module):
+    def __init__(self, c, c_out=None, groups=32, dropout=0.0):
+        super().__init__()
+        c_out = c if c_out is None else c_out
+
+        self.proj = nn.Identity() if c_out == c else nn.Conv2d(c, c_out, 1)
+        self.block = nn.Sequential(
+            nn.GroupNorm(min(groups, c), c),
+            nn.SiLU(),
+            nn.Conv2d(c, c_out, 3, padding=1, bias=False),
+            # ZERO INIT ON THE LAST NORM OF THE BLOCK
+            nn.GroupNorm(min(groups, c_out), c_out),
+            nn.SiLU(),
+            nn.Dropout2d(p=dropout),
+            nn.Conv2d(c_out, c_out, 3, padding=1, bias=False),
+        )
+        
+        # --- ZERO INIT RESIDUAL TRICK ---
+        # Initialize the second GroupNorm weights to 0 so the block starts as identity
+        nn.init.zeros_(self.block[3].weight)
+        nn.init.zeros_(self.block[3].bias)
+    def forward(self, x):
+        return self.proj(x) + self.block(x)
+
+class Down2D(nn.Module):
+    def __init__(self, c_in, c_out):
+        super().__init__()
+        self.block = nn.Sequential(
+            ResBlock2D(c_in, c_out, dropout=0.2),
+            ResBlock2D(c_out, c_out),
+            nn.Conv2d(c_out, c_out, 4, stride=2, padding=1),
+        )
+    def forward(self, x): return self.block(x)
+
+
+class Up2D(nn.Module):
+    def __init__(self, c_in, c_out, groups=8, dropout=0.4):
+        super().__init__()
+        self.conv_in = nn.Conv2d(c_in, c_out, kernel_size=3, padding=1)
+        self.block   = nn.Sequential(
+            ResBlock2D(c_out, c_out, groups=groups, dropout=dropout),
+            ResBlock2D(c_out, c_out, groups=groups, dropout=dropout),
+        )
+
+    def forward(self, x):
+        # Bilinear is standard for 2D
+        x = F.interpolate(x, scale_factor=2, mode='bilinear', align_corners=False)
         x = self.conv_in(x)
         x = self.block(x)
         return x

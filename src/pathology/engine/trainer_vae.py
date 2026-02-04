@@ -37,7 +37,7 @@ class VAESystem(pl.LightningModule):
             print(f"[Rank {self.global_rank}] Compiling VAE model...")
             self.model = torch.compile(
                 self.model,
-                mode=getattr(self.config, 'compile_mode', 'default'),
+                mode=getattr(self.config, 'compile_mode', 'reduce-overhead'),
                 dynamic=getattr(self.config, 'compile_dynamic', False)
             )
 

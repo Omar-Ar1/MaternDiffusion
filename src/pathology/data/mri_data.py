@@ -131,6 +131,19 @@ import nibabel as nib
 from torch.utils.data import Dataset
 from torchvision import transforms
 from random import randint
+import torchvision.transforms.functional as F
+
+class SquarePad:
+    """
+    Pads the image with zeros (black) to make it square, preserving aspect ratio.
+    """
+    def __call__(self, image):
+        w, h = image.size
+        max_wh = max(w, h)
+        hp = int((max_wh - w) / 2)
+        vp = int((max_wh - h) / 2)
+        padding = (hp, vp, hp, vp)
+        return F.pad(image, padding, 0, 'constant')
 
 class AnomalousMRIDataset(Dataset):
     """Anomalous MRI dataset for Testing/Inference."""
@@ -144,9 +157,14 @@ class AnomalousMRIDataset(Dataset):
                 "iterateKnown": returns a stack of all slices containing the tumor.
                 "iterateUnknown": returns the entire volume.
         """
+        self.seed = 42
+        random.seed(self.seed) 
+        np.random.seed(self.seed) 
+        torch.manual_seed(self.seed)
         self.transform = transforms.Compose([
             transforms.ToPILImage(),
-            transforms.CenterCrop((175, 240)),
+            SquarePad(),
+            #transforms.CenterCrop((175, 240)),
             transforms.Resize(shape, transforms.InterpolationMode.BILINEAR),
             transforms.ToTensor(),
             transforms.Normalize((0.5,), (0.5,)), # Fixed Tuple
@@ -155,7 +173,8 @@ class AnomalousMRIDataset(Dataset):
 
         self.transform_mask = transforms.Compose([
                     transforms.ToPILImage(),
-                    transforms.CenterCrop((175, 240)),
+                    SquarePad(),
+                    #transforms.CenterCrop((175, 240)),
                     transforms.Resize(shape, transforms.InterpolationMode.NEAREST),
                     transforms.ToTensor(), 
                     transforms.RandomRotation(degrees=(-90, -90)),
@@ -241,8 +260,10 @@ class AnomalousMRIDataset(Dataset):
 
         if self.slice_selection == "random":
             # Pick ONE random slice from the tumor region
-            slice_idx = randint(tumor_range.start, tumor_range.stop - 1)
-            
+            rng = random.Random(self.seed + idx)  # deterministic per sample
+            slice_idx = rng.randint(tumor_range.start, tumor_range.stop - 1)
+
+
             # Extract 2D slice: (H, W)
             slice_img = image[slice_idx, ...]
             

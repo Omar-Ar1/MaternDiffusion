@@ -35,7 +35,8 @@ def get_base_parser():
     parser.add_argument("--diffusion_steps", type=int, default=1000)
     parser.add_argument("--beta_schedule", type=str, default="cosine")
     parser.add_argument("--noise_type", type=str, choices=["matern", "gaussian", "simplex_raw", "simplex_raw_gauss", "simplex_fbm", "simplex_fbm_gauss"], default="gaussian")
-    
+    parser.add_argument("--use_mahalanobis_loss", action="store_true", help="Use The Mehlabonis Loss for Training with Matern Noise")
+
     # VAE Specifics
     parser.add_argument("--beta", type=float, default=1.0, help="KL weighting (Beta-VAE)")
     parser.add_argument("--C_t", type=float, default=0.0, help="Capcity Annealing for KL")
@@ -61,6 +62,11 @@ def get_base_parser():
     parser.add_argument("--length_scale", type=float, nargs="+", default=[5.0], help="Correlation Length(s). Give 1 value for isotropic, 3 for 3D anisotropic (D H W)")
     parser.add_argument("--smoothness", type=float, default=1.5, help="Smoothness Parameter of Matern Noise")
     parser.add_argument("--noise_scale", type=float, default=1.0, help="Unit variance scaling for custom noise types")
+    
+    # Hyper-Model Stochastic Parameters
+    parser.add_argument("--matern_stochastic", action="store_true", help="Enable random sampling of noise parameters during training")
+    parser.add_argument("--matern_rho_range", type=float, nargs=2, default=[1.0, 10.0], help="Min/Max for length scale sampling")
+    parser.add_argument("--matern_nu_range", type=float, nargs=2, default=[0.5, 3.0], help="Min/Max for smoothness sampling")
 
     # --- Distributed ---
     parser.add_argument("--ddp", action="store_true", help="Use DistributedDataParallel")
@@ -165,7 +171,14 @@ def get_cfg(args_list=None, mode="train"):
         if args.exp_name is None:
             # Generate a default exp name: dataset_model_noise_seed
             args.exp_name = f"{args.dataset}_{args.model}_{args.noise_type}_seed{args.seed}"
-        
+            if args.matern_stochastic:
+                args.exp_name = f"{args.dataset}_{args.model}_{args.noise_type}_stochastic_seed{args.seed}"
+            if args.model == "vae":
+                args.exp_name = f"{args.dataset}_{args.model}_seed{args.seed}"
+            if args.use_mahalanobis_loss:
+                args.exp_name = f"{args.dataset}_{args.model}_{args.noise_type}_whitened_seed{args.seed}"
+
+
         args.exp_dir = os.path.join(args.exp_root, args.exp_name)
         
         # Default subdirs if not explicitly set
@@ -209,3 +222,4 @@ def get_cfg(args_list=None, mode="train"):
     }
     
     return args
+

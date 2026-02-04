@@ -1,4 +1,4 @@
-from .models import UNet3D_Eps, UNet2D_Eps, GaussianDiffusion, VAE3D
+from .models import UNet3D_Eps, UNet2D_Eps, GaussianDiffusion, VAE3D, VAE2D
 from .data.datamodule import PathologyDataModule
 import torch 
 
@@ -30,11 +30,15 @@ class ModelFactory:
             if config.dim == 3:
                 return VAE3D(
                     in_channels=1,
-                    base_channels=config.base,
-                    z_channels=config.z_dim
+                    base=config.base,
+                    z_dim=config.z_dim
                 )
             else:
-                raise ValueError("2D VAE not implemented yet.")
+                return VAE2D(
+                    in_channels=1,
+                    base=config.base,
+                    z_dim=config.z_dim
+                )
         
     @staticmethod
     def load_from_checkpoint(config, checkpoint_path, device):

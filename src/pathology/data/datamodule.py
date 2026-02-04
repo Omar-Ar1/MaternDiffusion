@@ -124,7 +124,7 @@ class PathologyDataModule(pl.LightningDataModule):
             )
         elif self.cfg.dataset == "fakedata":
              # Implementation for leather/fakedataset
-             leather_root = getattr(self.cfg, 'leather_root', "./data/leather_dataset/leather")
+             leather_root = getattr(self.cfg, 'leather_root', "/gpfs/workdir/arbiom/3D_Pathology_Detection/data/leather_dataset/leather")
              self.train_dataset = MVTecADDataset(
                  root_dir=leather_root,
                  shape=self.cfg.shape,

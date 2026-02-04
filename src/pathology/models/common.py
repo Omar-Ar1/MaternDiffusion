@@ -68,6 +68,36 @@ class FactorEmbConcat(nn.Module):
         return e       
 
 
+class MaternParameterEmbedding(nn.Module):
+    """
+    Embeds Matern noise parameters (rho, nu) into the conditioning space using 
+    sinusoidal encodings for high-frequency resolution of continuous parameters.
+    """
+    def __init__(self, cond_dim: int, emb_dim: int = 32):
+        super().__init__()
+        self.emb_dim = emb_dim
+        # MLP to mix the sinusoidal embeddings and project to conditioning space
+        self.mlp = nn.Sequential(
+            nn.Linear(emb_dim * 2, cond_dim * 2),
+            nn.SiLU(),
+            nn.Linear(cond_dim * 2, cond_dim)
+        )
+        
+    def forward(self, rho: torch.Tensor, nu: torch.Tensor):
+        # rho: (B,) or (B, D) float, nu: (B,) float
+        if rho.dim() == 2:
+            # For anisotropic scales, we use the mean as the primary scale for embedding
+            # Optimization: One could also embed each dim independently if needed.
+            rho = rho.mean(dim=1)
+            
+        # 1. Apply sinusoidal encoding to each parameter
+        # We use the existing sinusoidal_time_embedding function
+        rho_emb = sinusoidal_time_embedding(rho, self.emb_dim)
+        nu_emb = sinusoidal_time_embedding(nu, self.emb_dim)
+        
+        # 2. Concatenate and project
+        x = torch.cat([rho_emb, nu_emb], dim=-1) # (B, 2 * emb_dim)
+        return self.mlp(x)
 
 # =============================================================
 # Flash Attention block

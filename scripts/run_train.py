@@ -60,7 +60,6 @@ def main():
     
     # 5. Callbacks
     # 5a. Best Checkpoint (Based on Validation Loss)
-    # Note: DiffusionSystem logs 'val/loss', which is what we monitor.
     best_checkpoint_callback = ModelCheckpoint(
         dirpath=args.checkpoints_dir,
         filename=f'best-{args.model}-{args.dataset}-' + '{epoch:02d}-{val/loss:.4f}',
@@ -94,9 +93,6 @@ def main():
     # 6. Global Performance Optimizations
     torch.set_float32_matmul_precision('high') # Enable TF32 for Ampere+
     torch.backends.cudnn.benchmark = True      # Fast kernels for fixed shapes
-    
-    # Note: torch.compile is now handled inside system.setup() 
-    # for better DDP stability.
 
     # Determine precision strategy
     if args.amp:
@@ -115,7 +111,7 @@ def main():
         # Increase timeout to 1 hour to handle initial 3D compilation
         strategy = DDPStrategy(
             timeout=timedelta(seconds=3600),
-            find_unused_parameters=False
+            find_unused_parameters=True,
         )
     else:
         strategy = 'auto'

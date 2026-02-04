@@ -12,7 +12,10 @@ from tqdm import tqdm
 from torch.utils.data import DataLoader
 
 # Project imports
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if PROJECT_ROOT not in sys.path:
+    sys.path.append(PROJECT_ROOT)
+    
 from src.pathology.config import get_cfg
 from src.pathology.data import ToothNPYDataset
 from src.pathology.models import GaussianDiffusion, UNet3D_Eps
@@ -235,13 +238,14 @@ if __name__ == "__main__":
     if torch.cuda.is_available():
         model_gpu = load_model_from_checkpoint(checkpoint_path, torch.device("cuda"), args)
 
+        fp16_stats = bench_ddim_sample(model_gpu, x, x_t, tooth_id, t_star, torch.device("cuda"), amp_dtype=torch.bfloat16)
+        print("[BENCH][GPU bf16][Before Compiling...]", fp16_stats)
+
         model_gpu.model = torch.compile(
             model_gpu.model,
             mode='reduce-overhead',
             dynamic=False,
         )
-        fp16_stats = bench_ddim_sample(model_gpu, x, x_t, tooth_id, t_star, torch.device("cuda"), amp_dtype=torch.float16)
-        print("[BENCH][GPU fp16]", fp16_stats)
 
         bf16_stats = bench_ddim_sample(model_gpu, x, x_t, tooth_id, t_star, torch.device("cuda"), amp_dtype=torch.bfloat16)
-        print("[BENCH][GPU bf16]", bf16_stats)
+        print("[BENCH][GPU bf16][After Compiling]", bf16_stats)

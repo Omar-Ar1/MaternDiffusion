@@ -39,6 +39,54 @@ def diffusion_loss(diffusion, x0, mask, args):
     
     return loss, x_hat
 
+def compute_gradients(x, spacing=None):
+    """
+    Computes finite difference gradients for 2D or 3D tensors.
+    Returns a list of gradients [gx, gy, (gz)].
+    """
+    dims = x.ndim
+    grads = []
+    
+    # 2D Input: (B, C, H, W)
+    if dims == 4:
+        # Gradient X (width)
+        dx = torch.zeros_like(x)
+        dx[..., :, :-1] = x[..., :, 1:] - x[..., :, :-1]
+        grads.append(dx)
+        
+        # Gradient Y (height)
+        dy = torch.zeros_like(x)
+        dy[..., :-1, :] = x[..., 1:, :] - x[..., :-1, :]
+        grads.append(dy)
+
+    # 3D Input: (B, C, D, H, W)
+    elif dims == 5:
+        # Gradient X (width)
+        dx = torch.zeros_like(x)
+        dx[..., :, :, :-1] = x[..., :, :, 1:] - x[..., :, :, :-1]
+        grads.append(dx)
+
+        # Gradient Y (height)
+        dy = torch.zeros_like(x)
+        dy[..., :, :-1, :] = x[..., :, 1:, :] - x[..., :, :-1, :]
+        grads.append(dy)
+
+        # Gradient Z (depth)
+        dz = torch.zeros_like(x)
+        dz[..., :-1, :, :] = x[..., 1:, :, :] - x[..., :-1, :, :]
+        grads.append(dz)
+    
+    # Apply spacing if provided
+    if spacing is not None:
+        # Check if spacing matches dimension count (2D vs 3D)
+        # We assume spacing is ordered (pixel_dim_1, pixel_dim_2, ...)
+        # If user passed 3 values but input is 2D, we just slice the first 2.
+        eff_spacing = spacing[:len(grads)]
+        for i, s in enumerate(eff_spacing):
+            grads[i] = grads[i] / (s + 1e-8)
+
+    return grads
+
 def vae_loss(
     x, x_hat, 
     mu, logvar, 
@@ -47,90 +95,122 @@ def vae_loss(
     C_t=0.0,              # Capacity Annealing for KLD
     mode="huber",         # {"elastic","huber","charbonnier"}
     alpha=0.7,            # for elastic: α·L1 + (1−α)·L2
-    delta=0.02,           # Huber threshold (in [-1,1] range)
+    delta=0.02,           # Huber threshold
     eps=1e-3,             # Charbonnier epsilon
     use_grad=True,        # add gradient (edge) loss
     use_ssim=True,        # add SSIM loss
     ssim_module=None,
-    grad_weight=0.0,     # weight of gradient loss
+    grad_weight=0.0,      # weight of gradient loss
     ssim_weight=0.0,
-    edge_aware=True,      # emphasize voxels near edges of the target
+    edge_aware=False,     # emphasize voxels near edges
     edge_boost=2.0,       # strength of edge weighting
-    spacing=(1.0,1.0,1.0),
-    mask=None,             # (B,1,D,H,W) or None
+    spacing=(1.0, 1.0, 1.0),
+    mask=None,            # (B,1,...) or None
     clamp_logvar=(-10, 10)
 ):
     """
-    Returns a scalar reconstruction loss. Assumes inputs scaled to [-1,1].
+    Adaptive reconstruction loss for both 2D (B,C,H,W) and 3D (B,C,D,H,W).
+    Assumes inputs scaled to [-1,1].
     """
+    
+    # --- 1. Detect Dimensions & Compute Gradients ---
+    # x.ndim is 4 for 2D, 5 for 3D
+    is_3d = (x.ndim == 5)
+    
+    # Get gradients for input (used for edge_aware weights and grad_loss)
+    # Returns list: [dx, dy] or [dx, dy, dz]
+    grads_x = compute_gradients(x, spacing)
 
-    # --- edge-aware weights from target gradient magnitude
+    # --- 2. Edge-Aware Weights ---
     if edge_aware:
-        gx, gy, gz = _finite_diff_3d(x, spacing)
-        edge_mag = torch.sqrt(gx*gx + gy*gy + gz*gz + 1e-8)  # (B,1,D,H,W)
+        # Sum of squares of all gradients
+        mag_sq = sum([g**2 for g in grads_x])
+        edge_mag = torch.sqrt(mag_sq + 1e-8)
+        
         # normalize per-batch to [0,1]
         e = edge_mag / (edge_mag.mean() + 1e-8)
         w_edge = (1.0 + edge_boost * torch.clamp(e, 0, 1))
     else:
         w_edge = torch.ones_like(x)
 
-    # optional mask (to focus tooth only)
+    # --- 3. Mask Handling ---
     if mask is not None:
-        w = mask
+        w = mask * w_edge
     else:
-        w = torch.ones_like(x)
+        w = w_edge
 
-    # --- base intensity loss
-    if mode == "elastic": #alpha +0 => l2
-        l1 = (w * (x_hat - x).abs()).mean()
-        l2 = (w * (x_hat - x).pow(2)).mean()
+    # --- 4. Base Intensity Loss ---
+    diff = x_hat - x
+    
+    if mode == "elastic":
+        l1 = (w * diff.abs()).mean()
+        l2 = (w * diff.pow(2)).mean()
         base = (alpha * l1 + (1.0 - alpha) * l2)
 
     elif mode == "huber":
-        r = (x_hat - x)
-        abs_r = r.abs()
-        # Huber: 0.5 r^2 (|r|<=δ) + δ(|r| - 0.5δ)
-        huber = torch.where(abs_r <= delta, 0.5 * r*r, delta*(abs_r - 0.5*delta))
+        abs_r = diff.abs()
+        huber = torch.where(abs_r <= delta, 0.5 * diff.pow(2), delta * (abs_r - 0.5 * delta))
         base = (w * huber).mean()
 
     elif mode == "charbonnier":
-        # Charbonnier: sqrt(r^2 + eps^2) (robust L1)
-        r2 = (w * (x_hat - x)).pow(2)
+        r2 = (w * diff).pow(2)
         base = (torch.sqrt(r2 + eps*eps)).mean()
 
     else:
         raise ValueError("mode must be one of {'elastic','huber','charbonnier'}")
 
-    # --- gradient loss (encourages sharp, aligned edges)
+    # --- 5. Gradient Loss ---
+    grad_loss = torch.tensor(0.0, device=x.device)
     
-    dx, dy, dz = _finite_diff_3d(x, spacing)
-    dxh, dyh, dzh = _finite_diff_3d(x_hat, spacing)
-    grad_loss = (w * (dxh - dx).abs()).mean() + \
-                (w * (dyh - dy).abs()).mean() + \
-                (w * (dzh - dz).abs()).mean()
-    
-
     if use_grad:
+        grads_hat = compute_gradients(x_hat, spacing)
+        
+        # Sum absolute differences of all gradient components (dx, dy, [dz])
+        grad_diff_sum = 0
+        for gx, gh in zip(grads_x, grads_hat):
+            grad_diff_sum += (w * (gh - gx).abs()).mean()
+            
+        grad_loss = grad_diff_sum
         recon_loss = base + grad_weight * grad_loss
-    
-    ssim_loss = ssim_module(x_hat, x)
-    
-    if use_ssim:
-        recon_loss = recon_loss + ssim_weight * ssim_loss
-    
+    else:
+        recon_loss = base
+
+    # --- 6. SSIM Loss ---
+    ssim_val = torch.tensor(0.0, device=x.device)
+    if use_ssim and ssim_module is not None:
+        # Note: Ensure your ssim_module matches the input dimension!
+        # Usually 2D SSIM expects 4D input, 3D SSIM expects 5D.
+        ssim_val = ssim_module(x_hat, x)
+        recon_loss = recon_loss + ssim_weight * ssim_val
+
+    # --- 7. KL Divergence ---
+    # Clamp logvar for numerical stability
     logvar = torch.clamp(logvar, *clamp_logvar)
 
-    kl = kl_standard_normal(mu, logvar)
+    # Standard Normal KL: -0.5 * sum(1 + log(var) - mu^2 - var)
+    kl_element = -0.5 * (1 + logvar - mu.pow(2) - logvar.exp())
     
-    if len(kl.shape) > 3:
-        kl = kl.mean(dim=(2, 3, 4)).mean()   
+    # Adaptive Mean Reduction based on Dimensions
+    # We want to sum over channel/spatial dims but usually we return a mean scalar per batch or total mean.
+    # Your original code reduced spatial dims first, then total mean.
+    
+    if is_3d:
+        # (B, Z, D, H, W) -> reduce D, H, W -> (B, Z) -> mean
+        spatial_dims = (2, 3, 4)
     else:
-        kl = kl.mean()               # scalar
+        # (B, Z, H, W) -> reduce H, W -> (B, Z) -> mean
+        spatial_dims = (2, 3)
+        
+    kl = kl_element.mean(dim=spatial_dims).mean()
 
-    total_loss = recon_loss + beta * torch.abs(C_t - kl) # torch.abs(C_t - kl) , torch.tensor(0.0, device=kl.device))
-    psnr_val = psnr(x, x_hat, max_val=2.0)
+    # --- 8. Total Loss & Metrics ---
+    total_loss = recon_loss + beta * torch.abs(C_t - kl)
+    
+    # Simple PSNR for monitoring (assumes dynamic range is approx 2.0 because of [-1, 1])
+    mse = F.mse_loss(x_hat, x)
+    psnr_val = 10 * torch.log10((2.0 ** 2) / (mse + 1e-10))
 
-    return total_loss, recon_loss, kl, base, ssim_loss, grad_loss, psnr_val
+    return total_loss, recon_loss, kl, base, ssim_val, grad_loss, psnr_val
 
 # ---------------------------
 # Helper Functions
