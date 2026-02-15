@@ -536,13 +536,18 @@ class AsyncSimplexNoise:
         }
     
     def stop(self):
-        """Stop background threads."""
-        print("[AsyncSimplexNoise] Stopping workers...")
-        self.stop_flag.set()
-        for worker in self.workers:
-            worker.join(timeout=2)
-        print("[AsyncSimplexNoise] Workers stopped")
-    
+        """Stop background threads safely."""
+        # Check if attribute exists in case __init__ failed
+        if hasattr(self, 'stop_flag'):
+            print("[AsyncSimplexNoise] Stopping workers...")
+            self.stop_flag.set()
+        
+        if hasattr(self, 'workers'):
+            for worker in self.workers:
+                if worker.is_alive():
+                    worker.join(timeout=2)
+            print("[AsyncSimplexNoise] Workers stopped")
+
     def __del__(self):
         """Cleanup on destruction."""
         self.stop()

@@ -13,6 +13,12 @@ from torch.amp import autocast
 import torch.nn.functional as F
 from tqdm import tqdm
 
+import numpy as np
+from skimage.filters import threshold_otsu
+from ..utils.common import is_main_process, ensure_dir
+from ..utils.data_utils import parse_batch
+
+
 def compute_dice(pred, target, eps=1e-6):
     """Voxel-level Dice coefficient."""
     intersection = (pred * target).sum().item()
@@ -20,30 +26,61 @@ def compute_dice(pred, target, eps=1e-6):
     return (2. * intersection + eps) / (union + eps)
 
 def compute_voxel_metrics(pred_mask, gt_mask, eps=1e-6):
-    """Computes Dice, IoU, Precision, and Recall at voxel level."""
-    # Ensure boolean/binary
-    pred = (pred_mask > 0.5).astype(bool)
-    target = (gt_mask > 0.5).astype(bool)
-    
-    tp = np.logical_and(pred, target).sum()
-    fp = np.logical_and(pred, np.logical_not(target)).sum()
-    fn = np.logical_and(np.logical_not(pred), target).sum()
-    tn = np.logical_and(np.logical_not(pred), np.logical_not(target)).sum()
-    
+    """
+    Computes Dice, IoU, Precision, Recall, AUROC, and AUPRC at voxel level.
+    pred_mask: anomaly map (continuous)
+    gt_mask: ground truth binary mask
+    """
+
+    # Convert to numpy
+    pred_np = pred_mask
+    gt_np = (gt_mask > 0.5).astype(int)
+
+    # -----------------------------
+    # 1. Otsu thresholding for Dice/IoU
+    # -----------------------------
+    tau = threshold_otsu(pred_np)
+    pred_bin = (pred_np > tau).astype(int)
+
+    tp = np.logical_and(pred_bin == 1, gt_np == 1).sum()
+    fp = np.logical_and(pred_bin == 1, gt_np == 0).sum()
+    fn = np.logical_and(pred_bin == 0, gt_np == 1).sum()
+    tn = np.logical_and(pred_bin == 0, gt_np == 0).sum()
+
     precision = tp / (tp + fp + eps)
     recall = tp / (tp + fn + eps)
     dice = (2 * tp) / (2 * tp + fp + fn + eps)
     iou = tp / (tp + fp + fn + eps)
-    
+
+    # -----------------------------
+    # 2. AUROC + AUPRC (continuous)
+    # -----------------------------
+    pred_flat = pred_np.flatten()
+    gt_flat = gt_np.flatten()
+
+    # AUROC
+    try:
+        auroc = roc_auc_score(gt_flat, pred_flat)
+    except ValueError:
+        auroc = float("nan")  # happens if only one class present
+
+    # AUPRC (Average Precision)
+    try:
+        auprc = average_precision_score(gt_flat, pred_flat)
+    except ValueError:
+        auprc = float("nan")
+
     return {
         'dice': float(dice),
         'iou': float(iou),
         'precision': float(precision),
-        'recall': float(recall)
+        'recall': float(recall),
+        'auroc': float(auroc),
+        'auprc': float(auprc),
+        'otsu_threshold': float(tau)
     }
 
-from ..utils.common import is_main_process, ensure_dir
-from ..utils.data_utils import parse_batch
+
 
 
 
@@ -119,7 +156,7 @@ class ReconstructionErrorAnalyzer:
         bsz = error_map.shape[0]
         scores = []
         for i in range(bsz):
-            err = error_map[i]
+            err = error_map[i] * (error_map[i] > 0.3).float()
             if mask is not None:
                 valid_err = err[mask[i] > 0.5]
                 if valid_err.numel() == 0:
@@ -362,6 +399,8 @@ class PathologyDetectionEvaluator:
                 'mean_iou': float(np.mean([m['iou'] for m in voxel_metrics])),
                 'mean_precision': float(np.mean([m['precision'] for m in voxel_metrics])),
                 'mean_recall': float(np.mean([m['recall'] for m in voxel_metrics])),
+                'mean_auroc': float(np.mean([m['auroc'] for m in voxel_metrics])),
+                'mean_auprc': float(np.mean([m['auprc'] for m in voxel_metrics])),
                 'count': len(voxel_metrics)
             }
         
@@ -665,12 +704,23 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
 
         for batch in loader:
             x, mask, tid, info = parse_batch(batch, device)
-            pathology_scores, score_fields, err_maps, x_recons = compute_anomaly_score(
-                model, x, t_star, tid,
-                mask=mask if getattr(config, 'use_mask_for_scoring', True) else None,
-                metric=getattr(config, 'anomaly_metric', 'combined'),
-                return_map=True
-            )
+            try:
+                res = compute_anomaly_score(
+                    model=model, 
+                    x=x, 
+                    t_star=t_star, 
+                    tooth_id=tid,
+                    mask=mask if getattr(config, 'use_mask_for_scoring', True) else None,
+                    metric=getattr(config, 'anomaly_metric', 'combined'),
+                    return_map=True
+                )
+                if len(res) == 4:
+                    pathology_scores, score_fields, err_maps, x_recons = res
+                else:
+                    raise ValueError(f"compute_anomaly_score returned {len(res)} values instead of 4 even with return_map=True. Result: {res}")
+            except Exception as e:
+                print(f"[Error] Visual save failed at compute_anomaly_score: {e}")
+                continue
             if count >= 20:
                 break
             
@@ -685,7 +735,6 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                     sf_list = [score_fields[timestep][i] for timestep in range(len(score_fields))]
                 
                 pred = "pathology" if score >= threshold else "healthy"
-                
                 if pred != label:
                     continue
                 
@@ -709,9 +758,12 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                 cols = 4 if unc_map is not None else 3
                 
                 # MRI Special handling: Add Binary Pred and GT columns
-                mri_special = (config.dataset == 'mri' and label == 'pathology')
+                ds_name = str(getattr(config, 'dataset', '')).lower()
+                mri_special = ('mri' in ds_name and label == 'pathology')
                 if mri_special:
                     cols += 2
+                    if count <= 1 and is_main_process():
+                        print(f"[Debug] MRI Pathology plot: adding segmentation columns.")
                 
                 if is_3d:
                     mid_axial    = x.shape[2] // 2
@@ -794,7 +846,12 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                             f"Axial (max error idx={max_axial_idx})")
                 else:
                     # 2D Case: Just one row
-                    bin_pred = (err_map_masked > 0.5).float() if mri_special else None
+                    bin_pred = None
+                    if mri_special:
+                        err_map_masked_np = err_map_masked.detach().cpu().numpy() if isinstance(err_map_masked, torch.Tensor) else err_map_masked
+                        tau = threshold_otsu(err_map_masked_np)
+                        bin_pred = (err_map_masked > tau).float()
+                    #bin_pred = (err_map_masked > 0.5).float() if mri_special else None
                     gt_mask = mask[i, 0].float() if mri_special else None
                     
                     plot_row(axs[0],
@@ -812,48 +869,76 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                 plt.savefig(os.path.join(save_dir, f"{label}_{count}.png"))
                 plt.close()
 
-                # --- Score field plots (separate figure) ---
+                # --- Enhanced Score Field Visualization ---
                 if plot_scores and len(sf_list) > 0:
                     rows = len(sf_list)
-                    fig, axs = plt.subplots(rows, 1, figsize=(6, 4*rows))
+                    # We create a plot showing the magnitude and direction of the "flow"
+                    fig, axs = plt.subplots(rows, 1, figsize=(8, 6*rows))
                     if rows == 1:
                         axs = [axs]
+                        
                     for j, sf_vol in enumerate(sf_list):
-                        # sf_vol: (C, D, H, W) or (C, H, W)
+                        # 1. Extraction of slice
                         if sf_vol.ndim == 4: # 3D
                             mid_axial = sf_vol.shape[1] // 2
-                            sf_slice = sf_vol[0, mid_axial].float()  # (H, W)
+                            # Average over channels if multi-channel, then take slice
+                            sf_slice = sf_vol.mean(dim=0)[mid_axial].float() 
                         else: # 2D
-                            sf_slice = sf_vol[0].float()
+                            sf_slice = sf_vol.mean(dim=0).float()
 
-                        # finite differences
-                        grad_y = F.pad(sf_slice[1:, :] - sf_slice[:-1, :], (0, 0, 1, 0))
-                        grad_x = F.pad(sf_slice[:, 1:] - sf_slice[:, :-1], (1, 0, 0, 0))
+                        # 2. Gaussian Smoothing (Crucial for interpretability)
+                        # High frequency noise in diffusion gradients makes raw quiver plots unreadable.
+                        # We use a large-ish blur to reveal the "structural flow".
+                        sigma = 2.0
+                        k_size = 7
+                        # Create 2D kernel
+                        kernel_range = torch.arange(-(k_size//2), k_size//2 + 1, device=sf_slice.device)
+                        yy, xx = torch.meshgrid(kernel_range, kernel_range, indexing='ij')
+                        kernel = torch.exp(-(xx**2 + yy**2) / (2 * sigma**2))
+                        kernel = kernel / kernel.sum()
+                        
+                        sf_smoothed = F.conv2d(
+                            sf_slice.unsqueeze(0).unsqueeze(0), 
+                            kernel.unsqueeze(0).unsqueeze(0), 
+                            padding=k_size//2
+                        ).squeeze()
+
+                        # 3. Compute Spatial Gradients of the smoothed score
+                        # This points toward areas where the model wants to change the intensity most.
+                        grad_y = F.pad(sf_smoothed[1:, :] - sf_smoothed[:-1, :], (0, 0, 1, 0))
+                        grad_x = F.pad(sf_smoothed[:, 1:] - sf_smoothed[:, :-1], (1, 0, 0, 0))
 
                         U = grad_x.cpu().numpy()
                         V = grad_y.cpu().numpy()
+                        Mag = np.sqrt(U**2 + V**2)
 
+                        # 4. Visualization: Magnitude Heatmap + Sparse Quiver
+                        # Heatmap shows WHERE the model is active
+                        im = axs[j].imshow(Mag, cmap='viridis', interpolation='bilinear')
+                        fig.colorbar(im, ax=axs[j], fraction=0.046, pad=0.04)
+                        
+                        # Quiver shows DIRECTION (downsampled)
+                        step = 8 # Larger step for clarity
                         H, W = U.shape
                         X, Y = np.meshgrid(np.arange(W), np.arange(H))
-
-                        # downsample for readability
-                        step = 4
-                        X_ds = X[::step, ::step]
-                        Y_ds = Y[::step, ::step]
-                        U_ds = U[::step, ::step]
-                        V_ds = V[::step, ::step]
-
-                        axs[j].quiver(X_ds, Y_ds, U_ds, V_ds, angles="xy", scale_units="xy", scale=1)
-                        axs[j].set_title(f"Score Field (grad of scalar) timestep {j}")
+                        
+                        X_ds, Y_ds = X[::step, ::step], Y[::step, ::step]
+                        U_ds, V_ds = U[::step, ::step], V[::step, ::step]
+                        
+                        # Normalize arrows for equal length (shows pure direction)
+                        M_ds = np.sqrt(U_ds**2 + V_ds**2) + 1e-8
+                        axs[j].quiver(X_ds, Y_ds, U_ds/M_ds, V_ds/M_ds, 
+                                     color='white', alpha=0.6, scale=20, width=0.005)
+                        
+                        axs[j].set_title(f"Score Drift Flow (σ={sigma}) | Step {j}")
                         axs[j].invert_yaxis()
                         axs[j].axis('off')
 
-                    plt.suptitle(f"{label.upper()} | Score Fields | {info_t}")
+                    plt.suptitle(f"{label.upper()} | Enhanced Drift Analysis | {info_t}")
                     plt.tight_layout()
-                    plt.savefig(os.path.join(save_dir, f"{label}_{count}_scorefields.png"))
+                    plt.savefig(os.path.join(save_dir, f"{label}_{count}_scorefields.png"), dpi=200)
                     plt.close()
 
 
     except Exception as e:
         print(f"Visual save failed: {e}")
-

@@ -37,7 +37,7 @@ class VAESystem(pl.LightningModule):
             print(f"[Rank {self.global_rank}] Compiling VAE model...")
             self.model = torch.compile(
                 self.model,
-                mode=getattr(self.config, 'compile_mode', 'reduce-overhead'),
+                mode=getattr(self.config, 'compile_mode', 'default'),
                 dynamic=getattr(self.config, 'compile_dynamic', False)
             )
 
@@ -68,6 +68,9 @@ class VAESystem(pl.LightningModule):
                             self.logger.experiment.add_histogram(f'weights/{name}', param.data, self.global_step)
 
     def training_step(self, batch, batch_idx):
+        if getattr(self.config, 'compile', False):
+            torch.compiler.cudagraph_mark_step_begin()
+            
         x, mask, tooth_id, _ = parse_batch(batch, self.device)
         
         # Forward Pass

@@ -63,7 +63,7 @@ def main():
     best_checkpoint_callback = ModelCheckpoint(
         dirpath=args.checkpoints_dir,
         filename=f'best-{args.model}-{args.dataset}-' + '{epoch:02d}-{val/loss:.4f}',
-        monitor='val/loss_ema',
+        monitor='val/loss_ema', # [val/loss_ema, val/loss_raw] either for diffusion
         save_top_k=1,
         mode='min',
         save_last=True
@@ -111,7 +111,7 @@ def main():
         # Increase timeout to 1 hour to handle initial 3D compilation
         strategy = DDPStrategy(
             timeout=timedelta(seconds=3600),
-            find_unused_parameters=True,
+            find_unused_parameters=False,
         )
     else:
         strategy = 'auto'

@@ -1,0 +1,27 @@
+{
+    "dataset": "tooth",
+    "shape": [
+        64,
+        64,
+        32
+    ],
+    "rhos": [
+        19.999999999999996,
+        19.999999999999996,
+        19.999999999999996
+    ],
+    "nu": 0.5,
+    "anisotropic": false,
+    "validation": {
+        "r2_log": 0.9821418737473784,
+        "mean_rel_error": 0.33860228898960487,
+        "max_rel_error": 0.8258430157754385
+    },
+    "convergence": {
+        "success": true,
+        "n_iterations": 0,
+        "n_function_evals": 80,
+        "improvement_pct": 97.83148453284899
+    },
+    "recommended_command": "--noise_type matern --length_scale 20.0 20.0 20.0 --smoothness 0.5"
+}

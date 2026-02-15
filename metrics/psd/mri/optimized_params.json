@@ -1,0 +1,26 @@
+{
+    "dataset": "mri",
+    "shape": [
+        256,
+        256
+    ],
+    "rhos": [
+        10.000000000000002,
+        10.000000000000002
+    ],
+    "nu": 1.0,
+    "anisotropic": false,
+    "use_exact_formula": false,
+    "validation": {
+        "r2_log": 0.9694983674572842,
+        "mean_rel_error": 0.5590792871103984,
+        "max_rel_error": 5.89123672346928
+    },
+    "convergence": {
+        "success": true,
+        "n_iterations": 0,
+        "n_function_evals": 120,
+        "improvement_pct": 98.23692332111153
+    },
+    "recommended_command": "--noise_type matern --length_scale 10.0 10.0 --smoothness 1.0 --use_exact_formula False"
+}

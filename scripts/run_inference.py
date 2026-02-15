@@ -44,13 +44,7 @@ def main():
     print(f"[Model] Loading {args.model} checkpoint from {args.checkpoint}...")
     model = ModelFactory.load_from_checkpoint(args, args.checkpoint, device)
 
-    print(f"[Compiling inner model...]")
-    # We compile the U-Net inside the GaussianDiffusion
-    model.model = torch.compile(
-        model.model,
-        mode='reduce-overhead',
-        dynamic=False,
-    )
+
     
     # 4. Optimal t* Selection
     # Default t_star if not specified
@@ -65,6 +59,14 @@ def main():
     
     print(f"[Inference] Selected t* = {t_star}")
 
+    print(f"[Compiling inner model...]")
+    # We compile the U-Net inside the GaussianDiffusion
+    model.model = torch.compile(
+        model.model if args.model == "diffusion" else model,
+        mode='reduce-overhead',
+        dynamic=True,
+    )
+    
     # 5. Full Evaluation
     print(f"🚀 Starting evaluation on {args.dataset}...")
     
@@ -199,4 +201,3 @@ def generate_diffusion_gifs(model, dataloader, device, args, t_star=None):
 
 if __name__ == "__main__":
     main()
-

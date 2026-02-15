@@ -5,6 +5,7 @@ import pytorch_lightning as pl
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 import numpy as np
+import math 
 
 # Assuming these imports exist in your project
 from ..models import EMA
@@ -74,7 +75,7 @@ class DiffusionSystem(pl.LightningModule):
                     # - 'mid': Bottleneck stability
                     # - 'in_conv', 'down1', 'up1': Input/Output boundaries
                     # - 'out': Final residual prediction
-                    targets = ['matern_emb', 'time_mlp', 'label_emb', 'film', 'mid', 'in_conv', 'down1', 'up1', 'out']
+                    targets = ['time_mlp', 'label_emb', 'film', 'mid', 'in_conv', 'down1', 'up1', 'out'] # 'matern_emb', 
                     if any(x in name for x in targets):
                         self.log(f'grad_norm/{name}', param.grad.data.norm(2), on_step=True)
                         
@@ -241,7 +242,7 @@ class DiffusionSystem(pl.LightningModule):
         # --- FIXED: Dynamic Dimensions ---
         # If 3D (B,C,D,H,W) -> reduce over [1,2,3,4]
         # If 2D (B,C,H,W)   -> reduce over [1,2,3]
-        spatial_dims = list(range(1, x0.ndim))
+        spatial_dims = list(range(2, x0.ndim))
         
         # --- MSE Calculation ---
         if mask is not None and args.use_mask_weighting:
@@ -271,7 +272,8 @@ class DiffusionSystem(pl.LightningModule):
             # Re-scale such that the whitened loss has similar magnitude to standard loss
             # Standard MSE is mean(|E|^2) in spatial domain
             # By Parseval, it's roughly mean(|E_fft|^2) / N
-            err_whitened = err_fft / (amp_spec + 1e-8)
+            eps = 0.001 * amp_spec.mean()
+            err_whitened = err_fft / (amp_spec + eps)
             
             # Complex magnitude squared: (real^2 + imag^2)
             mahalanobis_dist = (err_whitened.abs() ** 2).mean(dim=list(range(1, err_whitened.ndim)))
@@ -282,12 +284,17 @@ class DiffusionSystem(pl.LightningModule):
             
             if log_metrics:
                 self.log("train/mahalanobis_dist", loss, on_step=True, sync_dist=True)
+
         else:
 
             loss = mse.mean()
 
         # --- Logging ---
         if log_metrics:
+            if self.global_step % self.config.log_every == 0:
+                # self._log_spectral_gradients(eps_pred, noise, kwargs, spatial_dims, args)
+                self._log_whitened_residual(eps_pred, noise, kwargs, spatial_dims, args)
+                
             bucket = (t // 50).long() 
             
             for b in bucket.unique():
@@ -318,3 +325,153 @@ class DiffusionSystem(pl.LightningModule):
                 self.logger.experiment.add_histogram("noise/values", noise.detach(), self.global_step)
 
         return loss
+
+
+    def _log_spectral_gradients(self, eps_pred, noise, kwargs, spatial_dims, args):
+        """
+        Computes and logs the magnitude of loss gradients per frequency bucket.
+        This demonstrates the spectral bias of MSE vs Mahalanobis loss.
+        """
+        with torch.no_grad():
+            err = eps_pred - noise
+            # Spatial dims depend on 2D/3D (usually [1,2,3,4] or [1,2,3])
+            err_fft = torch.fft.rfftn(err, dim=spatial_dims)
+            # Average magnitude over batch and channels
+            # err_fft is (B, C, [Spatial]) -> Average over B (dim 0) and C (dim 1)
+            err_mag = err_fft.abs().mean(dim=(0, 1)) 
+            
+            # 1. Determine Radial Frequencies
+            # We assume shape is consistent across batch
+            shape = [err.shape[d] for d in spatial_dims]
+            coords = []
+            for i, s in enumerate(shape):
+                # rfftn uses rfft on LAST dimension
+                if i == len(shape) - 1:
+                    freq = torch.fft.rfftfreq(s, device=err.device)
+                else:
+                    freq = torch.fft.fftfreq(s, device=err.device)
+                coords.append(freq)
+            
+            grids = torch.meshgrid(*coords, indexing='ij')
+            # Radial distance in frequency space
+            radius = torch.stack(grids).norm(dim=0)
+            
+            # 2. Compute "Gradient Magnitude"
+            # For MSE: |dL/dE(k)| propto |E(k)|
+            # For Mahalanobis: |dL/dE(k)| propto |E(k)| / A(k)^2
+            if args.use_mahalanobis_loss and args.noise_type == 'matern':
+                # Note: amp_spec is sqrt(PSD). We divide by PSD = A(k)^2
+                amp_spec = self.model.get_amplitude_spectrum(**kwargs).to(err.device)
+                if amp_spec.ndim > len(spatial_dims):
+                    amp_spec = amp_spec.mean(dim=0) # Average over batch if stochastic
+                
+                grad_spec = err_mag / (amp_spec**2 + 1e-8)
+                prefix = "grad_spectral_balance/mahalanobis"
+            else:
+                grad_spec = err_mag
+                prefix = "grad_spectral_balance/mse"
+
+            # 3. Bucket by Radius
+            # Max radius is ~0.5 (Nyquist)
+            # Dividing into 10 buckets: 0-0.05, 0.05-0.1, ...
+            max_r = radius.max().item()
+            num_buckets = 5
+            for i in range(num_buckets):
+                r_start = (i / num_buckets) * max_r
+                r_end = ((i + 1) / num_buckets) * max_r
+                
+                mask = (radius >= r_start) & (radius < r_end)
+                if mask.any():
+                    val = grad_spec[mask].mean()
+                    bucket_name = ["Low", "Mid-Low", "Mid", "Mid-High", "High"][i]
+                    self.log(f"{prefix}/{bucket_name}_freq", val, on_step=True)
+                    
+                    if i == 0: low_val = val
+                    if i == 4: high_val = val
+            
+            # 4. Spectral Balance Metric: High / Low ratio
+            # A value near 1.0 indicates perfect spectral balance (white gradient)
+            # A value << 1.0 indicates low-frequency bias (typical of MSE on Matern)
+            if 'low_val' in locals() and 'high_val' in locals() and low_val > 1e-8:
+                self.log(f"{prefix}/balance_ratio_h_l", high_val / low_val, on_step=True)
+
+    def _log_whitened_residual(self, eps_pred, noise, kwargs, spatial_dims, args):
+        """
+        Logs per-frequency *loss contributions* that directly support:
+        - MSE: |E(k)|^2
+        - Mahalanobis: |E(k)|^2 / S(k)  where S(k)=A(k)^2
+        Also logs a flatness metric across buckets.
+        """
+        with torch.no_grad():
+            err = eps_pred - noise
+            E = torch.fft.rfftn(err, dim=spatial_dims)  # (B,C,...) complex
+
+            # frequency grid (matches your amplitude construction: rfft on last dim)
+            shape = [err.shape[d] for d in spatial_dims]
+            coords = []
+            for i, s in enumerate(shape):
+                coords.append(torch.fft.rfftfreq(s, device=err.device) if i == len(shape)-1
+                            else torch.fft.fftfreq(s, device=err.device))
+            grids = torch.meshgrid(*coords, indexing='ij')
+            radius = torch.stack(grids).norm(dim=0)  # (...), same as E spatial-freq shape
+
+            # power per coefficient (mean over batch+channels)
+            # IMPORTANT: use squared magnitude (energy), not abs mean
+            raw = (E.abs() ** 2).mean(dim=(0, 1))  # (...)
+
+            # exclude DC so "low" isn't dominated by a single coefficient
+            dc_mask = radius > 0
+
+            # Mahalanobis weighting if applicable
+            if args.use_mahalanobis_loss and args.noise_type == "matern":
+                A = self.model.get_amplitude_spectrum(**kwargs).to(err.device)
+
+                # ensure A matches rfftn output last dim
+                if A.shape[-1] != E.shape[-1]:
+                    A = A[..., :E.shape[-1]]
+
+                S = A ** 2
+
+                white = raw / (S + 1e-12)               # |E|^2 / S  (loss contribution per mode)
+                grad_energy = raw / (S + 1e-12) ** 2    # optional: |E|^2 / S^2 (gradient energy proxy)
+                prefix = "spectral_whitening/mahalanobis"
+            else:
+                white = raw  # for MSE run, "white" equals raw; we still log under mse prefix
+                grad_energy = raw
+                prefix = "spectral_whitening/mse"
+
+            # log-spaced buckets (better resolution at low frequencies)
+            num_buckets = 5
+            r = radius[dc_mask]
+            rmin, rmax = r.min().item(), r.max().item()
+            edges = torch.logspace(
+                math.log10(rmin), math.log10(rmax),
+                steps=num_buckets + 1, device=err.device
+            )
+
+            names = ["Low", "Mid-Low", "Mid", "Mid-High", "High"]
+            vals_raw, vals_white = [], []
+            for i in range(num_buckets):
+                m = dc_mask & (radius >= edges[i]) & (radius < edges[i+1])
+                if not m.any():
+                    continue
+
+                v_raw = raw[m].mean()
+                v_white = white[m].mean()
+                v_grad = grad_energy[m].mean()
+                cnt = m.sum().float()
+
+                self.log(f"{prefix}/raw_{names[i]}", v_raw, on_step=True)
+                self.log(f"{prefix}/white_{names[i]}", v_white, on_step=True)
+                self.log(f"{prefix}/gradE_{names[i]}", v_grad, on_step=True)   # secondary plot
+                self.log(f"{prefix}/count_{names[i]}", cnt, on_step=True)
+
+                vals_raw.append(v_raw)
+                vals_white.append(v_white)
+
+            # Flatness metrics (use log-scale to avoid domination by scale)
+            if len(vals_white) >= 3:
+                v = torch.stack(vals_white)
+                lv = torch.log(v + 1e-12)
+                self.log(f"{prefix}/flatness_logstd", lv.std(), on_step=True)          # smaller = flatter
+                self.log(f"{prefix}/balance_high_low", v[-1] / (v[0] + 1e-12), on_step=True)

@@ -20,7 +20,8 @@ wheels/
 .installed.cfg
 *.egg
 MANIFEST
-
+*.yml 
+*.txt
 # --- Environments ---
 .env
 .venv

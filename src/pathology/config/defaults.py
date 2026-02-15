@@ -173,10 +173,10 @@ def get_cfg(args_list=None, mode="train"):
             args.exp_name = f"{args.dataset}_{args.model}_{args.noise_type}_seed{args.seed}"
             if args.matern_stochastic:
                 args.exp_name = f"{args.dataset}_{args.model}_{args.noise_type}_stochastic_seed{args.seed}"
-            if args.model == "vae":
-                args.exp_name = f"{args.dataset}_{args.model}_seed{args.seed}"
             if args.use_mahalanobis_loss:
                 args.exp_name = f"{args.dataset}_{args.model}_{args.noise_type}_whitened_seed{args.seed}"
+            if args.model == "vae":
+                args.exp_name = f"{args.dataset}_{args.model}_seed{args.seed}"
 
 
         args.exp_dir = os.path.join(args.exp_root, args.exp_name)
