@@ -23,6 +23,7 @@ MANIFEST
 *.yml 
 *.txt
 *.json
+*.gif
 # --- Environments ---
 .env
 .venv
@@ -56,6 +57,7 @@ data/Tumour_Dataset/
 *.hdf5
 
 # --- Models & Checkpoints ---
+output/
 checkpoints/
 *.ckpt
 *.pt
