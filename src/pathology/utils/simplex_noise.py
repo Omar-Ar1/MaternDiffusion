@@ -35,7 +35,6 @@ import time
 from typing import Tuple, Optional, Sequence
 from scipy.special import erfinv
 from scipy.stats import rankdata
-import noise
 from fastsimplex import  noise3
 
 # ============================================================================

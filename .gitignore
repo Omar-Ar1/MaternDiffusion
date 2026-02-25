@@ -76,6 +76,7 @@ logs/
 !data/splits
 !data/*.json
 !output/**/hparams.yaml
+data/
 
 # --- Notebooks ---
 .ipynb_checkpoints

@@ -1,4 +1,5 @@
 import os, sys
+import argparse
 import torch
 import pytorch_lightning as pl
 from pytorch_lightning.callbacks import ModelCheckpoint, LearningRateMonitor
@@ -16,8 +17,11 @@ from pytorch_lightning.strategies import DDPStrategy
 from datetime import timedelta
 
 def main():
-    # 0. Distributed / Debug Settings
+    # 0. Distributed / Debug / Security Settings
     os.environ["TORCH_NCCL_ASYNC_ERROR_HANDLING"] = "1"
+    
+    # Allow unpickling of argparse.Namespace (required for PyTorch 2.6+ security defaults)
+    torch.serialization.add_safe_globals([argparse.Namespace])
     
     # 1. Configuration
     args = get_cfg(mode="train")
@@ -111,7 +115,7 @@ def main():
         # Increase timeout to 1 hour to handle initial 3D compilation
         strategy = DDPStrategy(
             timeout=timedelta(seconds=3600),
-            find_unused_parameters=False,
+            find_unused_parameters=True,
         )
     else:
         strategy = 'auto'

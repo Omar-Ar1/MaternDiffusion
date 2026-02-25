@@ -8,7 +8,7 @@ import numpy as np
 import argparse
 
 from .common import *
-from ..utils import MaternNoise, AsyncSimplexNoise
+from ..utils import MaternNoise
 
 
 # =============================================================
@@ -56,6 +56,7 @@ class GaussianDiffusion(nn.Module):
         self.noise_args = getattr(args, "noise_config", {})
 
         if self.noise_type in ["simplex_raw", "simplex_raw_gauss", "simplex_fbm", "simplex_fbm_gauss"]:
+            from ..utils import AsyncSimplexNoise
             print("[GaussianDiffusion] Initializing AsyncSimplexNoise...")
             self.noise_generator = AsyncSimplexNoise(
                 noise=self.noise_type,
@@ -88,6 +89,7 @@ class GaussianDiffusion(nn.Module):
     def reset_noise(self):
         # ============ Initialize Noise Generator (Simplex / Gaussian) ============
         if self.noise_type in ["simplex_raw", "simplex_raw_gauss", "simplex_fbm", "simplex_fbm_gauss"]:
+            from ..utils import AsyncSimplexNoise
             print("[GaussianDiffusion] Initializing AsyncSimplexNoise...")
             self.noise_generator = AsyncSimplexNoise(
                 noise=self.noise_type,

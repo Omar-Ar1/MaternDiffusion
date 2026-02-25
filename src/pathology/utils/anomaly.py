@@ -39,7 +39,7 @@ def compute_voxel_metrics(pred_mask, gt_mask, eps=1e-6):
     # -----------------------------
     # 1. Otsu thresholding for Dice/IoU
     # -----------------------------
-    tau = threshold_otsu(pred_np)
+    tau = 0.5 #threshold_otsu(pred_np)
     pred_bin = (pred_np > tau).astype(int)
 
     tp = np.logical_and(pred_bin == 1, gt_np == 1).sum()
@@ -721,8 +721,8 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
             except Exception as e:
                 print(f"[Error] Visual save failed at compute_anomaly_score: {e}")
                 continue
-            if count >= 20:
-                break
+            #if count >= 20:
+            #    break
             
             for i in range(len(x)):
                 score = pathology_scores[i]
@@ -738,10 +738,13 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                 if pred != label:
                     continue
                 
+                if pred == 'healthy':
+                    continue
+
                 # Removed tooth-specific filter to allow MRI/FakeData
                 count += 1
-                if count >= 20:
-                    break
+                #if count >= 20:
+                #    break
                 # Compute Uncertainty if estimator provided
                 unc_map = None
                 if unc_estimator:
@@ -849,7 +852,7 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                     bin_pred = None
                     if mri_special:
                         err_map_masked_np = err_map_masked.detach().cpu().numpy() if isinstance(err_map_masked, torch.Tensor) else err_map_masked
-                        tau = threshold_otsu(err_map_masked_np)
+                        tau = 0.5 #threshold_otsu(err_map_masked_np)
                         bin_pred = (err_map_masked > tau).float()
                     #bin_pred = (err_map_masked > 0.5).float() if mri_special else None
                     gt_mask = mask[i, 0].float() if mri_special else None

@@ -67,6 +67,8 @@ class PathologyDataModule(pl.LightningDataModule):
         if self.cfg.dataset == "tooth":
             self.train_dataset = ToothNPYDataset(
                 self.cfg.data_root, self.cfg.mask_root,
+                structure_path=self.cfg.structure_path,
+                metadata_path=self.cfg.meta_data,
                 transform=transforms,
                 shape=self.cfg.shape,
                 split='train',
@@ -75,6 +77,8 @@ class PathologyDataModule(pl.LightningDataModule):
             )
             self.val_dataset = ToothNPYDataset(
                 self.cfg.data_root, self.cfg.mask_root,
+                structure_path=self.cfg.structure_path,
+                metadata_path=self.cfg.meta_data,
                 shape=self.cfg.shape,
                 split='val',
                 healthy=True,
@@ -82,6 +86,8 @@ class PathologyDataModule(pl.LightningDataModule):
             )
             self.test_dataset = ToothNPYDataset(
                 self.cfg.data_root, self.cfg.mask_root,
+                structure_path=self.cfg.structure_path,
+                metadata_path=self.cfg.meta_data,
                 shape=self.cfg.shape,
                 split='test',
                 healthy=True,
@@ -89,6 +95,8 @@ class PathologyDataModule(pl.LightningDataModule):
             )
             self.pathology_test_dataset = ToothNPYDataset(
                 self.cfg.data_root, self.cfg.mask_root,
+                structure_path=self.cfg.structure_path,
+                metadata_path=self.cfg.meta_data,
                 shape=self.cfg.shape,
                 split='test',
                 healthy=False,
