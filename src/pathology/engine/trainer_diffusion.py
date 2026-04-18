@@ -42,7 +42,7 @@ class DiffusionSystem(pl.LightningModule):
         if getattr(self.config, 'compile', False):
             torch.compiler.cudagraph_mark_step_begin()
             
-        x0, mask, tooth_id, _ = parse_batch(batch, self.device)
+        x0, mask, tooth_id, _, _ = parse_batch(batch, self.device)
         
         loss = self.loss(diffusion=self.model, x0=x0, tooth_id=tooth_id, mask=mask, args=self.config)
         
@@ -87,7 +87,7 @@ class DiffusionSystem(pl.LightningModule):
         if getattr(self.config, 'compile', False):
             torch.compiler.cudagraph_mark_step_begin()
 
-        x0, mask, tooth_id, _ = parse_batch(batch, self.device)
+        x0, mask, tooth_id, _, _ = parse_batch(batch, self.device)
 
         # Prepare Matern parameters for consistent validation
         kwargs_val = {}

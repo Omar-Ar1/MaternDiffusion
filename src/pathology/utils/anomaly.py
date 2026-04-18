@@ -1,4 +1,5 @@
 import os
+from collections import defaultdict
 import torch
 from torch.nn.functional import conv3d
 import numpy as np
@@ -584,6 +585,7 @@ def find_optimal_t_star(model, healthy_loader, pathology_loader, device, config,
 def _collect_scores(model, loader, device, config, t_star=None, limit=None, 
                     anomaly_vmax=0.0, return_voxel_metrics=False, threshold=None):
     scores = []
+    patient_ids = []
     count = 0
 
     voxel_metrics_list = []
@@ -592,7 +594,7 @@ def _collect_scores(model, loader, device, config, t_star=None, limit=None,
         if limit and count >= limit:
             break
 
-        x, mask, tid, _ = parse_batch(batch, device)
+        x, mask, tid, info, pid = parse_batch(batch, device)
         
         # Determine if we should compute voxel metrics for this batch
         # We need return_voxel_metrics=True AND a mask that isn't just a full-volume 1s/0s (heuristic)
@@ -616,7 +618,6 @@ def _collect_scores(model, loader, device, config, t_star=None, limit=None,
             
             for i in range(len(x)):
                 m_gt = mask[i].cpu().numpy()
-                #m_pred = (err_maps[i, 0] > v_thresh).cpu().numpy()
                 
                 v_metrics = compute_voxel_metrics(err_maps[i, 0].cpu().numpy(), m_gt)
                 voxel_metrics_list.append(v_metrics)
@@ -633,11 +634,16 @@ def _collect_scores(model, loader, device, config, t_star=None, limit=None,
 
         batch_scores = batch_scores.cpu().tolist()
         scores.extend(batch_scores)
+        
+        # Track patient IDs for each score in this batch
+        batch_pid = pid if pid else f"unknown_{count}"
+        patient_ids.extend([batch_pid] * len(batch_scores))
+        
         count += len(x)
 
     if return_voxel_metrics:
-        return scores, anomaly_vmax, voxel_metrics_list
-    return scores, anomaly_vmax
+        return scores, anomaly_vmax, voxel_metrics_list, patient_ids
+    return scores, anomaly_vmax, patient_ids
 
 
 @torch.no_grad()
@@ -648,26 +654,28 @@ def evaluate_anomaly_detection(model, healthy_val_loader, healthy_loader, pathol
     1. Collect scores on Healthy (for calibration) and Pathology (for testing).
     2. Calibrate threshold.
     3. Compute metrics.
-    4. Visualize samples (with optional Uncertainty).
+    4. Patient-wise aggregation.
+    5. Visualize samples (with optional Uncertainty).
     """
     # 1. Collect Calibration Scores
     limit = getattr(config, 'eval_samples', None)
 
-    h_val_scores, _ = _collect_scores(model, healthy_val_loader, device, config, t_star, limit)
+    h_val_scores, _, _ = _collect_scores(model, healthy_val_loader, device, config, t_star, limit)
     
     # 2. Calibrate Threshold (using Healthy scores)
     calibrator = ThresholdCalibrator(target_fpr=getattr(config, 'target_fpr', 0.05))
     threshold = calibrator.calibrate(h_val_scores)
     
     # 3. Collect Test Scores (with Voxel Metrics for Pathology)
-    h_scores, anomaly_vmax = _collect_scores(model, healthy_loader, device, config, t_star, limit)
-    p_scores, anomaly_vmax, p_voxel_metrics = _collect_scores(
+    h_scores, anomaly_vmax, h_patient_ids = _collect_scores(model, healthy_loader, device, config, t_star, limit)
+    p_scores, anomaly_vmax, p_voxel_metrics, p_patient_ids = _collect_scores(
         model, pathology_loader, device, config, t_star, limit, 
         anomaly_vmax, return_voxel_metrics=True, threshold=threshold
     )
     
     all_scores = p_scores + h_scores
-    all_labels = [1]*len(p_scores) + [0]*len(h_scores) 
+    all_labels = [1]*len(p_scores) + [0]*len(h_scores)
+    all_patient_ids = p_patient_ids + h_patient_ids
     
     # 4. Calculate Metrics
     save_dir = getattr(config, 'output_dir', 'plots')
@@ -677,18 +685,39 @@ def evaluate_anomaly_detection(model, healthy_val_loader, healthy_loader, pathol
     evaluator = PathologyDetectionEvaluator(save_dir if is_main_process() else None)
     metrics = evaluator.evaluate(all_scores, all_labels, threshold, voxel_metrics=p_voxel_metrics)
     
+    # --- Patient-Wise Aggregation ---
+    patient_wise = _compute_patient_wise_metrics(
+        all_scores, all_labels, all_patient_ids,
+        p_scores, p_patient_ids, p_voxel_metrics
+    )
+    metrics['patient_wise'] = patient_wise
+    
     # Get Pathology Names for breakdown
     p_names = []
+    score_offset = 0
     for batch in pathology_loader:
-        if len(p_names) >= len(p_scores): break
-        _, _, _, info = parse_batch(batch, device)
-        if info: p_names.extend(info)
-        else: p_names.extend(["Unknown"] * batch[0].size(0))
+        if score_offset >= len(p_scores): break
+        _, _, _, info, pid = parse_batch(batch, device)
+        # Number of scores this batch produced = number of slices in the volume
+        n_slices = batch[0].size(0)
+        n_scores_in_batch = min(n_slices, len(p_scores) - score_offset)
+        
+        if info:
+            if isinstance(info, str):
+                # MRI: single string per patient, replicate for each slice
+                p_names.extend([info] * n_scores_in_batch)
+            elif isinstance(info, (list, tuple)):
+                p_names.extend(list(info)[:n_scores_in_batch])
+            else:
+                p_names.extend([str(info)] * n_scores_in_batch)
+        else:
+            p_names.extend(["Unknown"] * n_scores_in_batch)
+        score_offset += n_scores_in_batch
     
     path_breakdown = evaluator.evaluate_per_pathology(np.array(all_scores), np.array(all_labels), 
                                                        p_names)
     
-    # 4. Visualize (Main Process Only)
+    # 5. Visualize (Main Process Only)
     if is_main_process():
         _save_visuals(model, pathology_loader, device, config, t_star, save_dir, 
                       threshold, uncertainty_estimator, "pathology", vmax=anomaly_vmax, plot_scores=True)
@@ -697,13 +726,98 @@ def evaluate_anomaly_detection(model, healthy_val_loader, healthy_loader, pathol
 
     return {'metrics': metrics, 'pathology_breakdown': path_breakdown}
 
+
+def _compute_patient_wise_metrics(all_scores, all_labels, all_patient_ids,
+                                   p_scores, p_patient_ids, p_voxel_metrics):
+    """
+    Computes patient-level aggregated metrics.
+    
+    For each patient, computes the mean anomaly score across all their slices.
+    Then computes AUROC at the patient level and reports per-patient stats.
+    """
+    # --- 1. Group all scores by patient ---
+    patient_scores = defaultdict(list)
+    patient_labels = {}
+    for score, label, pid in zip(all_scores, all_labels, all_patient_ids):
+        patient_scores[pid].append(score)
+        patient_labels[pid] = label  # constant per patient
+    
+    # Per-patient mean score
+    per_patient = {}
+    patient_mean_scores = []
+    patient_mean_labels = []
+    for pid, scores in patient_scores.items():
+        scores_arr = np.array(scores)
+        per_patient[pid] = {
+            'mean_score': float(scores_arr.mean()),
+            'std_score': float(scores_arr.std()),
+            'n_slices': len(scores),
+            'label': int(patient_labels[pid])
+        }
+        patient_mean_scores.append(scores_arr.mean())
+        patient_mean_labels.append(patient_labels[pid])
+    
+    patient_mean_scores = np.array(patient_mean_scores)
+    patient_mean_labels = np.array(patient_mean_labels)
+    
+    # Patient-level AUROC
+    try:
+        patient_auroc = float(roc_auc_score(patient_mean_labels, patient_mean_scores))
+    except ValueError:
+        patient_auroc = float('nan')
+    
+    result = {
+        'anomaly_score': {
+            'mean': float(patient_mean_scores.mean()),
+            'std': float(patient_mean_scores.std()),
+            'variance': float(patient_mean_scores.var()),
+            'n_patients': len(per_patient),
+        },
+        'patient_auroc': patient_auroc,
+        'per_patient': per_patient,
+    }
+    
+    # --- 2. Group pathological voxel metrics by patient ---
+    if p_voxel_metrics and p_patient_ids:
+        metric_keys = ['dice', 'iou', 'precision', 'recall', 'auroc', 'auprc']
+        patient_voxel = defaultdict(lambda: defaultdict(list))
+        
+        for vm, pid in zip(p_voxel_metrics, p_patient_ids):
+            for k in metric_keys:
+                patient_voxel[pid][k].append(vm[k])
+        
+        # Aggregate: per-patient means and cross-patient stats
+        voxel_patient_wise = {}
+        for k in metric_keys:
+            patient_means_k = [np.mean(patient_voxel[pid][k]) for pid in patient_voxel]
+            patient_means_k = np.array(patient_means_k)
+            
+            voxel_patient_wise[k] = {
+                'mean': float(np.nanmean(patient_means_k)),
+                'std': float(np.nanstd(patient_means_k)),
+                'variance': float(np.nanvar(patient_means_k)),
+                'per_patient': {
+                    pid: {
+                        'mean': float(np.nanmean(patient_voxel[pid][k])),
+                        'std': float(np.nanstd(patient_voxel[pid][k])),
+                        'n_slices': len(patient_voxel[pid][k])
+                    }
+                    for pid in patient_voxel
+                }
+            }
+        
+        result['voxel_metrics'] = voxel_patient_wise
+    
+    return result
+
+
 def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, unc_estimator, label, vmax, plot_scores=False):
     """Helper to save visualizations with optional uncertainty, masked to ROI and max-error slice."""
     try:
         count = 0
 
         for batch in loader:
-            x, mask, tid, info = parse_batch(batch, device)
+            x, mask, tid, info, _ = parse_batch(batch, device)
             try:
                 res = compute_anomaly_score(
                     model=model, 
@@ -866,7 +980,17 @@ def _save_visuals(model, loader, device, config, t_star, save_dir, threshold, un
                             bin_pred=bin_pred,
                             gt_mask=gt_mask)
 
-                info_t = info[i] if info else ""
+                # info is per-volume (e.g. patient ID string), not per-slice
+                if info is None:
+                    info_t = ""
+                elif isinstance(info, str):
+                    info_t = info
+                elif isinstance(info, (list, tuple)) and len(info) > i:
+                    info_t = info[i]
+                elif isinstance(info, (list, tuple)) and len(info) > 0:
+                    info_t = info[0]
+                else:
+                    info_t = str(info)
                 plt.suptitle(f"{label.upper()} | {info_t}")
                 plt.tight_layout()
                 plt.savefig(os.path.join(save_dir, f"{label}_{count}.png"))

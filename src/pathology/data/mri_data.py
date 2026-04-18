@@ -121,7 +121,7 @@ class MRIDataset(Dataset):
         if self.transform:
             image = self.transform(image)
 
-        return image, torch.ones_like(image)
+        return image, torch.ones_like(image), subject
 
 
 import os
@@ -161,6 +161,7 @@ class AnomalousMRIDataset(Dataset):
         random.seed(self.seed) 
         np.random.seed(self.seed) 
         torch.manual_seed(self.seed)
+
         self.transform = transforms.Compose([
             transforms.ToPILImage(),
             SquarePad(),
@@ -179,7 +180,6 @@ class AnomalousMRIDataset(Dataset):
                     transforms.ToTensor(), 
                     transforms.RandomRotation(degrees=(-90, -90)),
                 ])
-        
         self.shape = shape
         self.slice_selection = slice_selection
         self.root_dir = root_dir
@@ -257,15 +257,14 @@ class AnomalousMRIDataset(Dataset):
         tumor_range = self.slices_dict[sample_id]
 
         # --- LOGIC BRANCHES ---
-
         if self.slice_selection == "random":
             # Pick ONE random slice from the tumor region
             rng = random.Random(self.seed + idx)  # deterministic per sample
             slice_idx = rng.randint(tumor_range.start, tumor_range.stop - 1)
 
 
-            # Extract 2D slice: (H, W)
-            slice_img = image[slice_idx, ...]
+            # Extract 2D axial slice: (H, W)
+            slice_img = image[:, :, slice_idx]
             
             # Apply Transforms
             if self.transform:
@@ -298,16 +297,15 @@ class AnomalousMRIDataset(Dataset):
             sample["image"] = torch.stack(processed_slices) 
             sample["mask"] = (torch.stack(processed_masks) > 0).float()
             sample["slices"] = list(tumor_range)
-            return sample["image"], sample["mask"]
+            return sample["image"], sample["mask"], None, sample_id
 
         elif self.slice_selection == "iterateUnknown":
             # Return stack of WHOLE VOLUME
             processed_slices = []
             
-            # Limit to avoid OOM if volume is huge? 
-            # For now, process all.
-            for i in range(image.shape[0]):
-                s_img = image[i, ...]
+            # Limit to avoid OOM if volume is huge
+            for i in range(image.shape[2]):
+                s_img = image[:, :, i]
                 if self.transform:
                     s_img = self.transform(s_img)
                 processed_slices.append(s_img)

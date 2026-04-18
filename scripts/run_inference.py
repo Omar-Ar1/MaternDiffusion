@@ -59,13 +59,7 @@ def main():
     
     print(f"[Inference] Selected t* = {t_star}")
 
-    print(f"[Compiling inner model...]")
-    # We compile the U-Net inside the GaussianDiffusion
-    model.model = torch.compile(
-        model.model if args.model == "diffusion" else model,
-        mode='reduce-overhead',
-        dynamic=True,
-    )
+
     
     # 5. Full Evaluation
     print(f"🚀 Starting evaluation on {args.dataset}...")
@@ -107,6 +101,19 @@ def main():
         print("\nPathology Breakdown:")
         for path, vals in results['pathology_breakdown'].items():
             print(f"  {path}: AUROC={vals['auroc']:.4f} (Count={vals['count']})")
+
+    if 'patient_wise' in metrics:
+        pw = metrics['patient_wise']
+        print(f"\n{'='*50}")
+        print(f"Patient-Wise Metrics ({pw['anomaly_score']['n_patients']} patients):")
+        print(f"  Mean Score:      {pw['anomaly_score']['mean']:.4f} ± {pw['anomaly_score']['std']:.4f}")
+        print(f"  Score Variance:  {pw['anomaly_score']['variance']:.6f}")
+        print(f"  Patient AUROC:   {pw.get('patient_auroc', 'N/A')}")
+        if 'voxel_metrics' in pw:
+            print(f"  Voxel Dice:      {pw['voxel_metrics']['dice']['mean']:.4f} ± {pw['voxel_metrics']['dice']['std']:.4f}")
+            print(f"  Dice Variance:   {pw['voxel_metrics']['dice']['variance']:.6f}")
+            print(f"  Voxel AUROC:     {pw['voxel_metrics']['auroc']['mean']:.4f} ± {pw['voxel_metrics']['auroc']['std']:.4f}")
+        print(f"{'='*50}")
 
     # 7. Animated Trajectory GIFs
     if args.gif and args.model == "diffusion":
@@ -201,3 +208,14 @@ def generate_diffusion_gifs(model, dataloader, device, args, t_star=None):
 
 if __name__ == "__main__":
     main()
+
+
+"""
+    print(f"[Compiling inner model...]")
+    # We compile the U-Net inside the GaussianDiffusion
+    model.model = torch.compile(
+        model.model if args.model == "diffusion" else model,
+        mode='reduce-overhead',
+        dynamic=True,
+    )
+"""

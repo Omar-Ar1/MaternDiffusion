@@ -71,7 +71,7 @@ class VAESystem(pl.LightningModule):
         if getattr(self.config, 'compile', False):
             torch.compiler.cudagraph_mark_step_begin()
             
-        x, mask, tooth_id, _ = parse_batch(batch, self.device)
+        x, mask, tooth_id, _, _ = parse_batch(batch, self.device)
         
         # Forward Pass
         # VAE3D returns: x_hat, mu, logvar, entropy_map
@@ -110,7 +110,7 @@ class VAESystem(pl.LightningModule):
         return total_loss
 
     def validation_step(self, batch, batch_idx):
-        x, mask, tooth_id, _ = parse_batch(batch, self.device)
+        x, mask, tooth_id, _, _ = parse_batch(batch, self.device)
         
         outputs = self.model(x, tooth_id)
         x_hat, mu, logvar = outputs[0], outputs[1], outputs[2]
